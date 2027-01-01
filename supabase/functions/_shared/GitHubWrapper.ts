@@ -505,6 +505,16 @@ export async function getAppSlug(scope?: Sentry.Scope): Promise<string | undefin
   }
 }
 
+/**
+ * Asks GitHub whether it accepts the App's id and private key: `GET /app`, signed with them. Throws when it doesn't. Says
+ * nothing about where the App is installed.
+ */
+export async function checkGitHubAppLogin(signal?: AbortSignal): Promise<"ready" | "unconfigured"> {
+  if (!Deno.env.get("GITHUB_APP_ID") || !Deno.env.get("GITHUB_PRIVATE_KEY_STRING")) return "unconfigured";
+  await untilAborted(app.octokit.request("GET /app", { request: { signal } }), signal);
+  return "ready";
+}
+
 // Resolve an org's numeric account id. GitHub App install deep-links take a
 // `target_id` query parameter that must be the numeric account id, not the org
 // login — so callers building an install URL need this. App-JWT auth; cached.

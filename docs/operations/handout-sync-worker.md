@@ -33,7 +33,7 @@ Before enabling `handoutSyncWorker.enabled: true` in a cluster:
 4. **GitHub App permissions:** Verify via `GET /app/installations` that every student-repo installation has approved `contents: write`, `pull_requests: write`, and `workflows: write`, and every template-repo installation has approved at least `contents: read`.
 5. **Post-deploy smoke checks:**
    - Run `NOTIFY pgrst;` after migrations apply.
-   - Verify `/healthz` returns 200 and Prometheus scrapes `:9464/metrics`.
+   - Verify `/healthz` and [`/readyz`](#provider-readiness) return 200 and Prometheus scrapes `:9464/metrics`.
    - Confirm no Kubernetes service account token is mounted:
      ```bash
      kubectl exec deploy/pawtograder-handout-sync-worker -- \
@@ -51,7 +51,7 @@ When an instructor splits or merges groups, a repository seed copies a source re
 
 Seeding is off until `public.system_settings` has `group_repo_transitions_enabled` set to the JSON boolean `true`. The migration inserts `false`, and any other value counts as off. Turn it on only when all of these hold:
 
-1. The worker is running with at least one replica, and `/healthz` returns 200.
+1. The worker is running with at least one replica, and [`/readyz`](#provider-readiness) returns 200.
 2. The metrics function exports the four `pawtograder_repository_seed_*` gauges [below](#seed-queue-metrics).
 3. On a deployment with Forgejo, the worker account is set up as described next, and it can list the members of each class's staff team.
 
@@ -59,6 +59,25 @@ Seeding is off until `public.system_settings` has `group_repo_transitions_enable
 UPDATE public.system_settings SET value = 'true'::jsonb, updated_at = now()
 WHERE key = 'group_repo_transitions_enabled';
 ```
+
+### Provider readiness
+
+`/healthz` says that the poll loop turns. `/readyz`, on the same port, also says whether both queues can be read and whether GitHub and Forgejo accept the worker's credentials:
+
+```json
+{ "ok": true, "queue_active": true, "providers": { "github": "ready", "forgejo": "off" } }
+```
+
+It returns 200 when `ok` is true and 503 otherwise. `ok` needs `queue_active`, GitHub `ready`, and Forgejo `ready` or `off`.
+
+| State          | Meaning                                                                                                            |
+| -------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `ready`        | The host accepted the credentials: `GET /app` as the GitHub App, `GET /user` as the worker's Forgejo account       |
+| `off`          | `FORGEJO_URL` is not set                                                                                           |
+| `unconfigured` | The worker has no credentials for the host                                                                         |
+| `error`        | The host refused them or didn't answer within 10 seconds. The log has `provider check failed` with the HTTP status |
+
+An answer is kept for a minute, or for 10 seconds while a host is not ready. `ready` doesn't prove access to a particular organization or repository. Don't use `/readyz` as a Kubernetes probe, because a restart repairs neither a credential nor an outage of the host.
 
 To stop new seeds, set it back to `'false'::jsonb`. Messages already queued still run; scale the worker to `0` to stop those too. `maintenance.sh down` records the value and turns it off, and `up` restores it ([planned-maintenance.md](./planned-maintenance.md)).
 

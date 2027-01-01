@@ -354,13 +354,14 @@ Deno.test("a delivery on top of a partial one moves the synced handout but doesn
       CONFIRMED
     )!;
     repo.synced_handout_sha = update.args.p_synced_handout_sha;
-    repo.verified_handout_sha = update.args.p_verified_handout_sha ?? repo.verified_handout_sha;
+    // As update_repository_metadata_with_lease: the merge is a new commit, so no verified handout clears the old one.
+    repo.verified_handout_sha = update.args.p_verified_handout_sha ?? null;
     return start.from_verified_handout;
   };
   assertEquals(deliver(H2, ["A.java"]), true);
-  assertEquals([repo.synced_handout_sha, repo.verified_handout_sha], [H2, H1]);
+  assertEquals([repo.synced_handout_sha, repo.verified_handout_sha], [H2, null]);
   assertEquals(deliver(H3), false, "H2 isn't held in full");
-  assertEquals([repo.synced_handout_sha, repo.verified_handout_sha], [H3, H1]);
+  assertEquals([repo.synced_handout_sha, repo.verified_handout_sha], [H3, null]);
 });
 
 Deno.test("a clean delivery on top of a verified handout verifies the next", () => {

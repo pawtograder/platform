@@ -71,6 +71,10 @@ interface Scenario {
   /** The target has no commit. */
   emptyTarget?: boolean;
   job?: Record<string, unknown>;
+  /** The instructor approved the target's head as it is. */
+  approveHead?: boolean;
+  /** Changes the source's row in `repositories`. */
+  sourceRow?: Record<string, unknown>;
   message?: Record<string, unknown>;
   pulls?: Record<string, unknown>[];
   signal?: AbortSignal;
@@ -91,7 +95,11 @@ interface Run {
   target: FixtureRepo;
   base: string;
   S: string;
+  /** The handout both repositories were made from. */
+  h: string;
   job: Record<string, unknown>;
+  /** Every update of the job: what it was limited to, and what it wrote. */
+  updates: { where: URLSearchParams; body: Record<string, unknown> }[];
   statuses: unknown[];
   synced: string[][];
   removed: string[];
@@ -155,7 +163,7 @@ async function seedOnce(scenario: Scenario, check: (run: Run) => Promise<void>) 
         source_sha: S,
         source_handout_sha: h,
         effective_handout_sha: null,
-        expected_target_sha: null,
+        expected_target_sha: scenario.approveHead ? base : null,
         target_branch: null,
         target_default_branch: null,
         planned_result_sha: null,
@@ -180,6 +188,7 @@ async function seedOnce(scenario: Scenario, check: (run: Run) => Promise<void>) 
       });
       const calls: { rpc: string; body: Record<string, unknown> }[] = [];
       const statuses: unknown[] = [];
+      const updates: Run["updates"] = [];
       const json = (body: unknown, status = 200) =>
         new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
       let recipientReads = 0;
@@ -215,6 +224,7 @@ async function seedOnce(scenario: Scenario, check: (run: Run) => Promise<void>) 
         switch (pathname.split("/").pop()) {
           case "repository_seed_jobs":
             if (request.method !== "PATCH") return json([job]);
+            updates.push({ where: new URL(request.url).searchParams, body });
             // An update that names the status it is for changes no job in another one.
             if (new URL(request.url).searchParams.get("status") === "eq.running" && job.status !== "running") {
               return json([]);
@@ -224,11 +234,13 @@ async function seedOnce(scenario: Scenario, check: (run: Run) => Promise<void>) 
             return json([{ id: JOB_ID }]);
           case "repositories": {
             const rows = [
-              repository(SOURCE_ID, "org/hw1-team", sourceBase),
+              { ...repository(SOURCE_ID, "org/hw1-team", sourceBase), ...scenario.sourceRow },
               repository(TARGET_ID, "org/hw1-new", base)
             ];
             return json(new URL(request.url).search.includes("id=eq.") ? [rows[1]] : rows);
           }
+          case "assignment_groups":
+            return json({ name: "Team" });
           case "assignments":
             return json({
               template_repo: "org/handout",
@@ -394,7 +406,9 @@ async function seedOnce(scenario: Scenario, check: (run: Run) => Promise<void>) 
         target,
         base,
         S,
+        h,
         job,
+        updates,
         statuses,
         synced,
         removed,
@@ -623,6 +637,74 @@ seedTest(
     await assertNothingPushed(r);
     assertEquals(r.outcome, "retry");
     assertStringIncludes(String(r.job.error), "former-bot can still read org/hw1-new");
+  }
+);
+
+for (const [label, sourceRow, derived] of [
+  ["what its source was made from", {}, true],
+  ["nothing, when its source's handout was never verified", { verified_handout_sha: null }, false],
+  ["nothing, when its source was synced after the approved commit", { synced_repo_sha: "5".repeat(40) }, false]
+] as const) {
+  seedTest(
+    `a job without a source handout gets it from ${label}, and saves it with the plan`,
+    { provider: "github", job: { source_handout_sha: null }, sourceRow },
+    (r) => {
+      const handout = derived ? r.h : null;
+      assertEquals([r.outcome, r.job.source_handout_sha, r.job.effective_handout_sha], ["completed", handout, handout]);
+      const plans = r.updates.filter((u) => "planned_result_sha" in u.body);
+      assertEquals(plans.length, 1);
+      assertEquals([plans[0].body.source_handout_sha, plans[0].where.get("planned_result_sha")], [handout, "is.null"]);
+      const [write] = r.named("update_repository_metadata_with_lease");
+      assertEquals(
+        [write.p_verified_handout_sha, write.p_clear_verified_handout_sha],
+        derived ? [r.h, undefined] : [undefined, true]
+      );
+      return Promise.resolve();
+    }
+  );
+}
+
+for (const approved of [true, false]) {
+  seedTest(
+    `the plan ${approved ? "keeps the commit the instructor approved" : "saves the target's head when none was approved"}`,
+    { provider: "github", ...(approved ? { approveHead: true } : {}) },
+    async (r) => {
+      assertEquals([r.outcome, r.job.expected_target_sha], ["completed", r.base]);
+      const [plan] = r.updates.filter((u) => "planned_result_sha" in u.body);
+      assertEquals("expected_target_sha" in plan.body, !approved);
+      await Promise.resolve();
+    }
+  );
+}
+
+seedTest(
+  "an import whose target moved after it was approved stops, and keeps the approved commit",
+  {
+    provider: "github",
+    // The instructor saw T1. The target's members have pushed since.
+    job: { mode: "import_branch", expected_target_sha: "7".repeat(40) }
+  },
+  async (r) => {
+    await assertNothingPushed(r);
+    assertEquals([r.outcome, r.job.status], ["target_diverged", "target_diverged"]);
+    assertEquals([r.job.expected_target_sha, r.job.planned_result_sha], ["7".repeat(40), null]);
+    assertEquals(
+      r.updates.filter((u) => "expected_target_sha" in u.body),
+      []
+    );
+  }
+);
+
+seedTest(
+  "a handout that was only recorded as synced, and never verified, is not taken for the source's",
+  {
+    provider: "github",
+    job: { source_handout_sha: null },
+    sourceRow: { synced_handout_sha: "a".repeat(40), verified_handout_sha: null, provisioning_handout_sha: null }
+  },
+  (r) => {
+    assertEquals([r.outcome, r.job.source_handout_sha, r.job.effective_handout_sha], ["completed", null, null]);
+    return Promise.resolve();
   }
 );
 

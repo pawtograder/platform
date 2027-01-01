@@ -12,7 +12,9 @@ import { FakeTime } from "jsr:@std/testing@^1/time";
 // and needs a non-empty private key. Nothing here authenticates. A static import would hoist above
 // this line.
 Deno.env.set("GITHUB_PRIVATE_KEY_STRING", Deno.env.get("GITHUB_PRIVATE_KEY_STRING") || "test-placeholder-key");
-const { HandoutSyncWorker, rpcTimeoutFor } = await import("./main.ts");
+const { HandoutSyncWorker, rpcTimeoutFor, runWorker } = await import("./main.ts");
+const { ProviderReadinessCache } = await import("./readiness.ts");
+const { checkForgejoWorkerLogin } = await import("../_shared/ForgejoWrapper.ts");
 type WorkerConfig = import("./main.ts").WorkerConfig;
 
 const MSG_ID = 42;
@@ -1405,4 +1407,220 @@ Deno.test("startup: bad Forgejo settings stop the worker, and no Forgejo account
     for (const [name, value] of before) value === undefined ? Deno.env.delete(name) : Deno.env.set(name, value);
     await Deno.remove(workDir, { recursive: true });
   }
+});
+
+const SECRET = "ghs_very-secret";
+const refused = (status?: number) => () =>
+  Promise.reject(Object.assign(new Error(`Bad credentials: ${SECRET}`), { status, request: { headers: SECRET } }));
+const answers =
+  <T>(value: T) =>
+  () =>
+    Promise.resolve(value);
+
+/**
+ * What a running worker's `/readyz` answers, and what is logged while it does. `queue` answers the database requests by
+ * path. `during` runs before the answer is read.
+ */
+async function readyz(
+  providers: ConstructorParameters<typeof ProviderReadinessCache>[1],
+  queue: (path: string) => Response = () => Response.json([]),
+  {
+    loadSolutionRepos,
+    during
+  }: {
+    loadSolutionRepos?: () => Promise<never>;
+    during?: (get: (path: string) => Promise<{ status: number; body: string }>) => Promise<void>;
+  } = {}
+) {
+  const workDir = await Deno.makeTempDir({ prefix: "hsw-readyz-" });
+  const probe = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  const port = probe.addr.port;
+  probe.close();
+  const logged: string[] = [];
+  const log = console.log;
+  console.log = (...args) => void logged.push(args.join(" "));
+  try {
+    const fetchStub: typeof fetch = async (input, init) => {
+      const request = new Request(input, init);
+      await request.body?.cancel();
+      return queue(new URL(request.url).pathname);
+    };
+    const running = runWorker(
+      { ...config(workDir), metricsPort: port },
+      {
+        fetch: fetchStub,
+        assertGitRuntime: STUB_GIT_RUNTIME,
+        providers,
+        ...(loadSolutionRepos ? { gitDeps: { loadSolutionRepos } } : {})
+      }
+    );
+    const get = async (path: string) => {
+      const res = await fetch(`http://127.0.0.1:${port}${path}`);
+      return { status: res.status, body: await res.text() };
+    };
+    // Both queues have been read by then, unless a job holds the only slot.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await during?.(get);
+    const [answer, health] = [await get("/readyz"), await get("/healthz")];
+    Deno.kill(Deno.pid, "SIGTERM");
+    assertEquals(await running, 0);
+    assert(![answer.body, health.body, ...logged].some((text) => text.includes(SECRET)), "no secret gets out");
+    return { status: answer.status, body: JSON.parse(answer.body), health: health.status };
+  } finally {
+    console.log = log;
+    await Deno.remove(workDir, { recursive: true });
+  }
+}
+
+for (const [label, github, forgejo, expected] of [
+  ["both hosts accept the worker", answers("ready"), answers("ready"), { ok: true, github: "ready", forgejo: "ready" }],
+  ["there is no Forgejo", answers("ready"), answers("off"), { ok: true, github: "ready", forgejo: "off" }],
+  [
+    "the worker has no credentials",
+    answers("unconfigured"),
+    answers("unconfigured"),
+    { ok: false, github: "unconfigured", forgejo: "unconfigured" }
+  ],
+  ["GitHub refuses the key", refused(401), answers("ready"), { ok: false, github: "error", forgejo: "ready" }],
+  ["Forgejo can't be reached", answers("ready"), refused(), { ok: false, github: "ready", forgejo: "error" }]
+] as const) {
+  Deno.test({
+    name: `readyz: ${label}`,
+    sanitizeOps: false,
+    sanitizeResources: false,
+    fn: async () => {
+      const { status, body, health } = await readyz({ github, forgejo } as never);
+      const { ok, ...providers } = expected;
+      assertEquals([status, body], [ok ? 200 : 503, { ok, queue_active: true, providers }]);
+      assertEquals(health, 200, "the liveness probe doesn't depend on it");
+    }
+  });
+}
+
+for (const [which, isDown] of [
+  ["both queues", () => true],
+  ["the handout queue", (path: string) => path.endsWith("/rpc/read")],
+  ["the seed queue", (path: string) => path.endsWith("/rpc/seed_worker_read")]
+] as const) {
+  Deno.test({
+    name: `readyz: not active while ${which} can't be read`,
+    sanitizeOps: false,
+    sanitizeResources: false,
+    fn: async () => {
+      const queue = (path: string) =>
+        isDown(path) ? Response.json({ message: "down" }, { status: 500 }) : Response.json([]);
+      const { status, body } = await readyz({ github: answers("ready"), forgejo: answers("off") }, queue);
+      assertEquals([status, body.ok, body.queue_active, body.providers.github], [503, false, false, "ready"]);
+    }
+  });
+}
+
+Deno.test({
+  name: "readyz: not active while a job of the first queue holds the only slot and the second was never read",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const reads: string[] = [];
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const message = {
+      msg_id: MSG_ID,
+      read_ct: 1,
+      enqueued_at: new Date().toISOString(),
+      vt: new Date(Date.now() + VT_SECONDS * 1000).toISOString(),
+      message: {
+        method: "sync_repo_to_handout",
+        shadow: true,
+        retry_count: 0,
+        args: {
+          repository_id: 7,
+          repository_full_name: "org/student-a",
+          template_repo: "org/handout",
+          from_sha: null,
+          to_sha: "a".repeat(40),
+          synced_repo_sha: null
+        }
+      }
+    };
+    const queue = (path: string) => {
+      if (path.endsWith("/rpc/set_vt_if_claimed")) return Response.json(true);
+      if (path.endsWith("/rpc/handout_worker_ack")) return Response.json("acked");
+      if (path.endsWith("/rpc/seed_worker_read")) reads.push("seed");
+      if (path.endsWith("/rpc/read")) {
+        reads.push("handout");
+        if (reads.length === 1) return Response.json([message]);
+      }
+      return Response.json([]);
+    };
+    const { status, body } = await readyz({ github: answers("ready"), forgejo: answers("off") }, queue, {
+      loadSolutionRepos: async () => {
+        await released;
+        throw new Error("stub: plan stopped by the test");
+      },
+      during: async (get) => {
+        const held = await get("/readyz");
+        assertEquals([held.status, JSON.parse(held.body).queue_active], [503, false]);
+        assertEquals(reads, ["handout"], "the job took the only slot before the seed queue was read");
+        release();
+        const deadline = Date.now() + 10_000;
+        while ((await get("/readyz")).status !== 200) {
+          assert(Date.now() < deadline, "never became ready");
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+      }
+    });
+    assertEquals([status, body.queue_active], [200, true]);
+    assert(reads.includes("seed"));
+  }
+});
+
+Deno.test(
+  "readiness: an answer is shared and kept, a bad one for a shorter time, and a host that hangs is an error",
+  async () => {
+    const time = new FakeTime();
+    try {
+      let calls = 0;
+      let github: () => Promise<"ready"> = () => Promise.resolve("ready");
+      const checks = { github: () => (calls++, github()), forgejo: answers("off" as const) };
+      const cache = new ProviderReadinessCache(() => {}, checks);
+      await Promise.all([cache.get(), cache.get()]);
+      await time.tickAsync(59_000);
+      await cache.get();
+      assertEquals(calls, 1);
+      github = refused(500);
+      await time.tickAsync(2_000);
+      assertEquals([(await cache.get()).github, calls], ["error", 2]);
+      github = () => new Promise(() => {});
+      await time.tickAsync(11_000);
+      const hanging = cache.get();
+      await time.tickAsync(10_001);
+      assertEquals([(await hanging).github, calls], ["error", 3]);
+    } finally {
+      time.restore();
+    }
+  }
+);
+
+Deno.test("readiness: Forgejo is asked who the worker is, with the worker's own login", async () => {
+  const env = {
+    FORGEJO_URL: "https://git.example.edu",
+    FORGEJO_WORKER_USERNAME: "git-worker",
+    FORGEJO_WORKER_TOKEN: SECRET
+  };
+  const check = (values: Record<string, string>, res?: () => Response) => {
+    const asked: string[] = [];
+    const request: typeof fetch = (input, init) => {
+      asked.push(`${input} ${new Headers(init?.headers).get("Authorization")}`);
+      return Promise.resolve(res!());
+    };
+    return { asked, answer: checkForgejoWorkerLogin(undefined, { get: (name) => values[name] }, request) };
+  };
+  assertEquals(await check({}).answer, "off");
+  assertEquals(await check({ FORGEJO_URL: env.FORGEJO_URL }).answer, "unconfigured");
+  const ok = check(env, () => Response.json({ login: "Git-Worker" }));
+  assertEquals(await ok.answer, "ready");
+  assertEquals(ok.asked, [`https://git.example.edu/api/v1/user Basic ${btoa(`git-worker:${SECRET}`)}`]);
+  await assertRejects(() => check(env, () => Response.json({ login: "admin" })).answer, Error, "another account");
+  const e = await assertRejects(() => check(env, () => new Response("no", { status: 401 })).answer, Error);
+  assertEquals([(e as Error & { status: number }).status, e.message.includes(SECRET)], [401, false]);
 });

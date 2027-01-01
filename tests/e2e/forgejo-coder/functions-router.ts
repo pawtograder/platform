@@ -21,7 +21,9 @@ const FUNCTIONS = [
   // Added at the end, so the ports above keep their numbers. It creates each class org's pawtograder-git-worker team.
   "forgejo-reconciler",
   // Called by the git worker after a group split, for an assignment without an autograder.
-  "seed-push-direct-submission"
+  "seed-push-direct-submission",
+  // Manage Groups asks it for the heads it previews.
+  "repository-head-info"
 ];
 
 const root = Deno.env.get("FUNCTIONS_DIR") ?? "/supabase/functions";

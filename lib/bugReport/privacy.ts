@@ -2678,6 +2678,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // internal: profile ids of the staff who can be given review work in a class
   _class_review_assignee_profile_ids: "none",
   // service_role internal: ids of seed jobs that are being deleted
+  // service_role internal: whether the caller is an instructor of the class or an administrator.
+  _can_transition_groups: "none",
   _claim_idle_repository_seed_jobs: "none",
   _cli_resolve_submission_file_id: "none",
   _collect_rubric_check_usage: {
@@ -2712,6 +2714,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _due_date_lookup_allowed: "none",
   // service_role internal: the cron's daily repo analytics refresh (a count of assignments)
   _enqueue_daily_repo_analytics_refresh: "none",
+  // service_role internal: queues the repository of a new group; returns nothing
+  _enqueue_repo_for_new_assignment_group: "none",
   _enqueue_repository_seed_job: "none",
   _eval_rubric_report_filter: "none",
   // a deadline timestamp
@@ -2735,12 +2739,24 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _lock_seed_job_for_retry: { $table: "repository_seed_jobs" },
   _lock_seed_submitter: "none",
   _lock_submission_group_is_archived: "none",
+  // service_role internal: limits how long the next lock is waited for; returns nothing
+  _limit_transition_lock_wait: "none",
+  // service_role internal: takes locks; returns nothing
+  _lock_transition_submitters: "none",
   _materialize_bare_check_regrade_comment: "none",
   // service_role internal: a review's per-student values keyed by profile id
   _merge_review_profile_key: "free_text",
+  // service_role internal: the caller's own request, checked. Group names and private profile ids
+  _normalize_group_transitions: "free_text",
   // internal: refuses a direct review assignment on a submission that is not ready to grade; returns nothing
   // ids of pushes (commit ids and a time), each with a version
   _prune_unstamped_push_events: "none",
+  // service_role internal: the response of publish_assignment_group_transitions
+  _publish_group_transitions_once: {
+    $: "none",
+    "$.transitions[*].created_groups[*].name": "free_text",
+    "$.transitions[*].created_groups[*].repo_slug": "free_text"
+  },
   _require_review_assignment_submission_ready: "none",
   // service_role internal helper returning { emails: string[] } of course staff emails
   _resolve_course_staff_cc_emails: { $: "none", "$.emails[*]": "email" },
@@ -2750,6 +2766,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _run_grading_automation_cron_assignment: "none",
   _run_grading_automation_cron_reminders: "none",
   _seed_dispatch_abandoned: "none",
+  // service_role internal: a branch name made from a student's login or a group's name
+  _seed_import_branch: "handle",
   _seed_job_is_ingesting: "none",
   _seed_job_ordered_after: "none",
   // service_role internal cron assignment candidate selector (returns assignment IDs)
@@ -2776,6 +2794,11 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // service_role internal self-review due date resyncs (void)
   _sync_group_self_review_due_dates: "none",
   _sync_individual_self_review_due_dates: "none",
+  // service_role internal: a submission id, and the ids of a request
+  _transition_active_submission_id: "none",
+  _transition_check_keys: "none",
+  _transition_id: "none",
+  _transition_uuids: "none",
   // rubric part names (course content) in a fixed error message
   _unassigned_assign_to_student_message: "none",
   // rubric part names (course content)
@@ -3255,6 +3278,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   get_assignment_llm_metrics: "none",
   // Staff-only readiness metadata (staff repo names, SHAs, booleans, graded-parts count); no personal data.
   get_assignment_repo_setup_checks: "none",
+  // Instructors only: seed job ids and booleans.
+  get_assignment_seed_job_retry_eligibility: "none",
   // UNCERTAIN: grader_result_score: score-like name; grade or configuration?; grading_total_score: score-like name; grade or configuration?
   get_assignments_for_student_dashboard: {
     "$[*].allow_not_graded_submissions": "none",
@@ -3644,6 +3669,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // void: atomically updates gradebooks.grading_policy and dependent gradebook_columns.dependencies.
   gradebook_update_policy_with_dependencies: "none",
   grader_result_is_staged_preview: "none",
+  group_repo_transitions_enabled: "none",
   help_request_caller_profile: "none",
   // Service-role only. An enum value: "all", "only_active_queue" or "none".
   help_request_creation_notification_setting: "none",
@@ -3790,6 +3816,11 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     $: "none",
     "$.errors[*].error": "free_text",
     "$.errors[*].group_name": "free_text"
+  },
+  publish_assignment_group_transitions: {
+    $: "none",
+    "$.transitions[*].created_groups[*].name": "free_text",
+    "$.transitions[*].created_groups[*].repo_slug": "free_text"
   },
   // Returns the submitter's force-push promotion counter.
   push_direct_promotion_version: "none",
@@ -4131,6 +4162,16 @@ export const EDGE_FUNCTIONS: Readonly<Record<string, JsonPathMap>> = {
     "$.error": "free_text"
   },
   repositoryGetFile: { $: "none", "$.content": "free_text", "$.error": "free_text" },
+  // The repository's name contains the student's login or the group's name
+  repositoryHeadInfo: {
+    $: "none",
+    "$.repositories[*].repository": "handle",
+    "$.repositories[*].default_branch": "free_text",
+    "$.repositories[*].head_commit_message": "free_text",
+    "$.repositories[*].metadata_warning": "free_text",
+    "$.repositories[*].error": "free_text",
+    "$.error": "free_text"
+  },
   // UNCERTAIN: Octokit commit objects; URL and id fields of author/committer are left none
   repositoryListCommits: {
     $: "none",

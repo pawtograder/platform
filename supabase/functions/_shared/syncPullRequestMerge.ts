@@ -46,7 +46,7 @@ export type SyncStart = Required<Pick<RecordedSyncPullRequest, "from_sha" | "fro
 
 /**
  * The start of a sync onto `row`. The handout a row was last synced to isn't always one it holds in full: a partial
- * delivery moves `synced_handout_sha` and leaves `verified_handout_sha` where it was.
+ * delivery moves `synced_handout_sha` and clears `verified_handout_sha`.
  */
 export function syncStart(row: { synced_handout_sha: string | null; verified_handout_sha: string | null }): SyncStart {
   const { synced_handout_sha: from_sha, verified_handout_sha: verified } = row;
@@ -177,8 +177,8 @@ type MergedPullRequestDetails = MergedPullRequest & {
  * And null unless the caller confirmed that the default branch has the merge now (`mergeOnDefaultBranch`). After a reset
  * of the branch, recording the merge would make every later sync skip a handout that the repository doesn't have.
  *
- * A recorded pull request that left files to the student, or was changed before its merge, moves the synced commits but
- * not `verified_handout_sha`. The same goes for one whose merge isn't confirmed (`baseAncestryConfirmed`).
+ * A recorded pull request that left files to the student, or was changed before its merge, moves the synced commits and
+ * names no verified handout, which makes the function clear `verified_handout_sha`. The same goes for one whose merge isn't confirmed (`baseAncestryConfirmed`).
  */
 export function mergedSyncPullRequestUpdate(
   pr: MergedPullRequestDetails,
@@ -238,7 +238,7 @@ export function mergedSyncPullRequestUpdate(
       p_expected_synced_repo_sha: repo.synced_repo_sha,
       p_synced_handout_sha: syncedSha,
       p_synced_repo_sha: mergeSha,
-      // Left alone when the merge isn't known to have delivered the whole handout.
+      // Without it, the new p_synced_repo_sha clears the column: the merge isn't known to have delivered the whole handout.
       ...(deliveredSha ? { p_verified_handout_sha: deliveredSha } : {}),
       p_clear_sync_block: !preservesBlock,
       p_sync_data: {

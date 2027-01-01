@@ -75,13 +75,27 @@ Each transition entry includes:
   `p_transitions` reference overlapping students, overlapping source groups, or conflicting target
   group names/IDs.
 
+The exact fields are listed at `_normalize_group_transitions` in
+`20261231160000_publish_assignment_group_transitions.sql`. An unknown field is refused, also inside
+`new_groups`, `sources`, and `target_destinations`. Three rules bind the page:
+
+- Every source group must contribute a student who moves. A group whose members all stay is refused, so
+  its work can't be handed to others.
+- `source_submission_id` is required with `active_submission` and refused with `default_branch_head`.
+- `preview_target_shas` needs an entry, `"group:<id>"` or `"profile:<uuid>"`, for every existing group
+  and student that something is copied to. It is the head of the default branch, or `null` when there is
+  no repository, or one that isn't ready and has no head. A ready repository with `null` is refused as
+  stale, because the lookup must have failed or the repository is new. When `repository-head-info`
+  returns an `error` for a target, the page must ask again and not send `null`.
+
 **Atomic execution order inside `publish_assignment_group_transitions`:**
 
 1. **Strict authorization & server-side feature readiness:**
    - Require **instructor or admin** (`user_privileges.role = 'admin' OR (class_id = p_class_id AND role = 'instructor')`,
      matching `publish_assignment_group_changes:703-721`)—never delegable via `manage_groups`.
    - If any transition sets `cancel_incomplete_reviews = true`, also require
-     `manage_review_assignments` (`20261226105000:193-228`).
+     `manage_review_assignments` in the class (`20261226105000:193-228`). Platform administrators are
+     not exempt.
    - If any transition sets `seed_repos = true`, verify `system_settings` key
      `'group_repo_transitions_enabled'` is `true` (server-side gate!), `assignment.repo_mode IN ('template_only_staff', 'template_with_student_forks')`,
      and—if `trigger_submissions = true`—`assignment.submission_mode = 'push'`.
@@ -89,18 +103,34 @@ Each transition entry includes:
      `v_actor_profile_id` from `user_roles WHERE user_id = auth.uid() AND class_id = p_class_id AND role IN ('instructor', 'admin')`.
 2. **Idempotency check:** If all `client_transition_id`s already exist in
    `assignment_group_transitions` with matching `request_fingerprint`, return the recorded result
-   idempotently; if partially present or mismatched fingerprint, abort with conflict.
+   idempotently; if partially present or mismatched fingerprint, abort with conflict. The page makes up
+   the fingerprint, so the database also compares a digest of the normalized plan that it computes
+   itself (`options._request_digest`). A plan that was edited under the same ID and fingerprint is a
+   conflict. This comes after
+   the assignment lock and an advisory lock per assignment, so the second of two simultaneous
+   publishes sees the first, and before the feature gate and the assignment's settings, so a retry
+   still gets its recorded result when either has changed since.
 3. **Consistent lock ordering (including submitter activation locks!) & full upfront validation:**
-   - Lock `assignments FOR SHARE`, then lock all referenced active `assignment_groups` in ascending
-     `id` order `FOR UPDATE`, acquire target seed locks (`seed_target:...`, ADR 2), AND acquire the
-     exact submitter advisory locks (`pg_advisory_xact_lock` + `submission_ordinal_counters` lock
-     used by submission activation at `20261228120000:2459-2484`) in deterministic order for all
-     source/target owners BEFORE validating `expected_active_submission_ids`! This prevents a
-     concurrent ingestion from changing the active submission between preview validation and commit.
+   - Lock `assignments FOR SHARE`, then every active `assignment_groups` row of the assignment in
+     ascending `id` order `FOR NO KEY UPDATE` (as the other group writers do; `FOR UPDATE` would
+     deadlock with graders, who hold `FOR KEY SHARE`), the group name lock, the target seed locks
+     (`seed_target:...`, ADR 2), the repositories, their leases, and the affected seed jobs.
+   - Then take the submitter locks (`pg_advisory_xact_lock` + `submission_ordinal_counters`) of all
+     source and target owners, BEFORE validating `expected_active_submission_ids`, so a concurrent
+     ingestion can't change the active submission between preview validation and commit. With them come
+     the locks that archiving and the deferred review and gradebook triggers need. Other writers take
+     these in different orders, so no fixed order is free of deadlocks: `_lock_transition_submitters`
+     waits for each only briefly, gives all of them up when one is taken, and tries again.
+   - A publish waits for locks for five seconds in all, counted from its start. Each wait is shorter than
+     `deadlock_timeout`. After one that was too long, or a deadlock, the publish gives up every lock,
+     including the assignment's and the groups', and starts again from the first. After five seconds it
+     fails with a retryable `55P03` (`busy`).
    - Validate everything upfront:
      - All source and existing target groups belong to `(p_class_id, p_assignment_id)` and have
        `archived_at IS NULL`.
-     - Every affected student is an active, non-disabled enrolled student in `p_class_id`.
+     - Every affected student is an active, non-disabled enrolled student in `p_class_id`. That includes
+       the current members of a destination group. The error names a student only if their profile is in
+       this class.
      - `group_config = 'groups'` rejects **any** individual target regardless of `transition_type`!
      - `expected_source_rosters`, `expected_target_rosters`, and `expected_active_submission_ids`
        match live DB state (rejecting stale previews cleanly so the UI reloads!).
@@ -114,7 +144,8 @@ Each transition entry includes:
 4. **Suppress intermediate repo sync & apply membership changes:**
    - Set internal transaction-local suppression flags inside the `SECURITY DEFINER` RPC
      (`sync_repos_after_assignment_group_change` recognizes the internal RPC suppression flag
-     separately from caller-level `manage_groups`).
+     separately from caller-level `manage_groups`). The existing `pawtograder.suppress_repo_sync`
+     setting already works for every instructor and platform administrator, so the trigger is unchanged.
    - Snapshot pre-mutation `snapshot_members` per source group.
    - Create new target groups (trigger assigns permanent `repo_slug`, ADR 3).
    - Delete departing `assignment_groups_members` rows and insert new `assignment_groups_members`
@@ -151,6 +182,10 @@ Each transition entry includes:
      - surviving source groups (that kept a subset of members!),
      - newly archived source groups (revoking all former student collaborators → `[]`),
      - newly solo students on `group_config = 'both'`.
+   - On Forgejo the membership triggers write the revocations and mark repositories as not ready in the
+     same transaction. Their requests to start `forgejo-reconciler` are put off and become one at the
+     end. That start is best effort: when it fails, the publish still commits, and the reconciler's
+     hourly run does the same work.
    - **Authoritative permission sync (fixing out-of-order roster snapshot races):** Serialize
      **all** collaborator writers (`sync_repo_permissions`, `create_repo` at
      `github-async-worker/index.ts:1900-1907`, `github-user-sync/index.ts:674-695`,
@@ -198,6 +233,12 @@ To eliminate drift between three parallel mutable arrays and prevent non-atomic 
   default-branch heads and diverged solo repos works identically on both providers. Confirmation
   displays exact groups to archive, repos to create/seed, per-source pinned SHAs, branches to
   import, grading dispatches, solo-repo backups, and affected reviews.
+  - When an existing target's members changed after the merge was staged, the modal names everyone who will be in
+    the group and who was added. Publishing waits until the instructor confirms that list, and a further change
+    needs another confirmation.
+  - Import branches are previewed as the RPC allocates them: from the student's login on the assignment's git host,
+    or the repository's name without one. A name that an earlier import into the group has gets `-job-<number>`,
+    and the number exists only after the publish.
 
 ### 3. Live observability, refresh, & independent retries
 
@@ -215,6 +256,8 @@ To eliminate drift between three parallel mutable arrays and prevent non-atomic 
   - `Handout mismatch — sync source/target first` (`handout_conflict`)
   - `Cancelled (membership changed)` (`cancelled`)
   - `Grading: Reserved / Dispatched / Uncertain / Ingesting / Complete / Failed`
+- The page reads the gate through `group_repo_transitions_enabled(p_class_id)`, because instructors can't
+  read `system_settings`. It answers only instructors of the class and platform administrators. While it is off, splits and merges change only the groups, and no retry is shown.
 - **Instructor/admin-only independent retry RPCs (both enforce `group_repo_transitions_enabled = true`):**
   - `retry_repository_seed_job(p_seed_job_id)` — re-enqueues failed git transfer while preserving
     immutable `expected_target_sha` / `planned_result_sha` and revalidating
@@ -222,6 +265,10 @@ To eliminate drift between three parallel mutable arrays and prevent non-atomic 
   - `retry_repository_seed_dispatch(p_seed_job_id)` — retries failed, uncertain, or stale
     (`reserved`/`dispatched`/`ingesting` >15 min) grading dispatch _only_ (bumping
     `dispatch_generation`, never re-running git push!).
+  - `get_assignment_seed_job_retry_eligibility(p_class_id, p_assignment_id)` — says for every copy of the
+    assignment which of the two retries would be accepted now, with the same roles and conditions. The page
+    can't see leases, claims and current recipients, so it asks when the copies change and once a minute while one
+    could be retried. The retries check again under locks.
 
 ### 4. Independently deployable 4-PR stack & required acceptance tests
 

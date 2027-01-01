@@ -389,15 +389,23 @@ test.describe("Instructor group management", () => {
       expect(data).toBeNull();
     }).toPass({ timeout: 60_000 });
 
+    // A group that has submissions is archived when it is emptied, not deleted (#1278). Its submission stays active,
+    // so that its grade still counts, and is frozen with the group.
     await expect(async () => {
       const { data, error } = await supabase
-        .from("submissions")
-        .select("is_active")
-        .eq("id", staleSubmission.submission_id)
+        .from("assignment_groups")
+        .select("archived_at, submissions(id, is_active)")
+        .eq("id", submittedStaleGroup!.id)
         .single();
       expect(error).toBeNull();
-      expect(data?.is_active).toBe(false);
+      expect(data?.archived_at).not.toBeNull();
+      expect(data?.submissions).toEqual([{ id: staleSubmission.submission_id, is_active: true }]);
     }).toPass({ timeout: 60_000 });
+    const { error: frozenError } = await supabase
+      .from("submission_reviews")
+      .update({ tweak: 1 })
+      .eq("submission_id", staleSubmission.submission_id);
+    expect(frozenError?.message).toMatch(/belongs to an archived group/);
   });
 
   // #1279: Manage Groups showed groups as they were when the course first loaded them, and a

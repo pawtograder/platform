@@ -104,6 +104,14 @@ every seed job binds and continuously revalidates four facts:
      fall back to `source_repo.provisioning_handout_sha` if
      `source_sha === source_repo.provisioning_base_sha`, else `NULL` (unknown)—never falsely
      attribute an unverified or newer handout SHA to an older commit!
+     The RPC has no git history, so it fills in `source_handout_sha` only when the SHAs are equal. The
+     worker derives it otherwise, in its first attempt (`#deriveSourceHandout` in
+     `_shared/gitSync/seedRepo.ts`), and saves it with the plan. A retry uses the saved value, also when
+     it is `NULL`.
+   - **`verified_handout_sha` belongs to `synced_repo_sha`:** `update_repository_metadata_with_lease`
+     clears `verified_handout_sha` when it writes a new `synced_repo_sha` without a verified handout, e.g.
+     after GitHub merged another upstream revision than the one that was asked for. Copies of that
+     repository then have an unknown handout, not the one from before the sync.
 2. **Verified immutable `repositories.provisioning_base_sha`:**
    - Add `provisioning_base_sha text NULL` and `provisioning_handout_sha text NULL` to
      `public.repositories`.
@@ -155,6 +163,10 @@ Let `source_branch` and `target_branch` be the resolved default branches of sour
    - For newly provisioned targets (`expected_target_sha IS NULL` at publish), the worker observes
      `T_head` once target readiness is reached (verifying `T_head === target.provisioning_base_sha`
      when known, else failing `target_diverged` if a student already pushed before seeding!).
+   - `import_branch` has the same guard when `expected_target_sha` was set at publish: an import that is
+     not planned yet stops with `target_diverged` when the target has moved. The worker never replaces a
+     value set at publish. Once the import is planned, later pushes to the target don't stop it, because an
+     import replaces nothing. Without an approved commit, the import goes onto the current head.
 2. **Pre-existing diverged solo repo (`group_config = 'both'`):**
    - Only allowed when the instructor confirmed `allow_replace_solo_profiles` for that student in
      the Split modal.
@@ -165,7 +177,9 @@ Let `source_branch` and `target_branch` be the resolved default branches of sour
    - Author/committer: `Pawtograder <noreply@pawtograder.com>`, timestamp = `seed_job.created_at`.
    - **Target tree selection:**
      - Let `target_verified_handout = target.verified_handout_sha ?? target.provisioning_handout_sha`
-       (never consulting unverified optimistic `target.synced_handout_sha`!).
+       (never consulting unverified optimistic `target.synced_handout_sha`!). The fallback holds only while
+       `synced_repo_sha` is `NULL` or `provisioning_base_sha`. After a later sync that was not verified, the
+       target's handout is unknown, and fork mode stops with `handout_conflict`.
      - If `source_handout_sha` and `target_verified_handout` are equal (or target is on same/unknown
        handout in template mode), `seed_tree = tree(S_sha)`.
      - **Fork-mode H1→H2 edge case (`repo_mode = 'template_with_student_forks'`):** If `target`
@@ -188,7 +202,7 @@ Let `source_branch` and `target_branch` be the resolved default branches of sour
      provenance trailers (`Pawtograder-Transition-Id`, `Pawtograder-Seed-Job-Id`,
      `Pawtograder-Source-Repo`, `Pawtograder-Source-Sha`).
 4. **Persist the complete deterministic reconstruction plan BEFORE ANY remote mutation (including backup push):**
-   - Persist **all** deterministic reconstruction inputs—`(source_sha, expected_target_sha, effective_handout_sha, planned_result_sha = C, planned_tree_sha = seed_tree, backup_branch, seed_ordered_at = now())`—via
+   - Persist **all** deterministic reconstruction inputs—`(source_sha, source_handout_sha, expected_target_sha, effective_handout_sha, planned_result_sha = C, planned_tree_sha = seed_tree, backup_branch, seed_ordered_at = now())`—via
      conditional `UPDATE ... WHERE planned_result_sha IS NULL` before touching the remote. (The
      job's immutable `created_at` is the deterministic commit timestamp.)
    - **Attempt-specific scratch isolation:** Every worker attempt runs in its own scratch directory

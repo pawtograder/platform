@@ -2727,7 +2727,8 @@ export async function processEnvelope(
           /**
            * Records what a finished sync delivered, the status and the commits in one statement. Postgres writes it
            * only while this job holds the lease, its own marker is in place, and the row is still on the handout this
-           * job started from. A newer desired_handout_sha stays: the row then reads as behind, which it is.
+           * job started from. A newer desired_handout_sha stays: the row then reads as behind, which it is. A new
+           * syncedRepoSha without a verifiedHandoutSha clears verified_handout_sha: it was verified at another commit.
            */
           const recordSync = async (
             syncData: Json,

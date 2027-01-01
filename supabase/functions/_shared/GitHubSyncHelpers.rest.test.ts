@@ -363,6 +363,13 @@ async function attempt(gh: FakeGitHub, row: Row, toSha: string) {
   }
 }
 
+/** As update_repository_metadata_with_lease writes them: a new commit without a verified handout clears the old one. */
+function recordCommits(row: Row, repoSha: string | null | undefined, verified: string | null | undefined) {
+  if (verified) row.verified_handout_sha = verified;
+  else if (repoSha && repoSha !== row.synced_repo_sha) row.verified_handout_sha = null;
+  row.synced_repo_sha = repoSha ?? row.synced_repo_sha;
+}
+
 /** Syncs the row's repository to `toSha` and records the outcome on it, as github-async-worker does. */
 async function sync(gh: FakeGitHub, row: Row, toSha: string) {
   const start = syncStart(row);
@@ -370,14 +377,12 @@ async function sync(gh: FakeGitHub, row: Row, toSha: string) {
   assertEquals(result.success, true, result.error);
   if (result.no_changes) {
     row.synced_handout_sha = toSha;
-    row.synced_repo_sha = result.repo_head_sha ?? row.synced_repo_sha;
-    row.verified_handout_sha = result.verified_delivered_handout_sha ?? row.verified_handout_sha;
+    recordCommits(row, result.repo_head_sha, result.verified_delivered_handout_sha);
   } else if (!result.blocked_by_student_changes) {
     const { syncData, shas } = syncPullRequestOutcome(result, toSha, row.sync_data, new Date(), start);
     row.sync_data = syncData;
     row.synced_handout_sha = shas.syncedHandoutSha ?? row.synced_handout_sha;
-    row.synced_repo_sha = shas.syncedRepoSha ?? row.synced_repo_sha;
-    row.verified_handout_sha = shas.verifiedHandoutSha ?? row.verified_handout_sha;
+    recordCommits(row, shas.syncedRepoSha, shas.verifiedHandoutSha);
   }
   return result;
 }
@@ -691,7 +696,7 @@ syncTest("a changed file in place in another default branch doesn't verify the f
   const h2 = await gh.commit({ "A.txt": "a2\n", "B.txt": "b\n" });
   gh.switchToDev(await gh.commit({ "A.txt": "a2\n" }));
   const result = await sync(gh, row, h2);
-  assertEquals([result.no_changes, row.synced_handout_sha, row.verified_handout_sha], [true, h2, h1]);
+  assertEquals([result.no_changes, row.synced_handout_sha, row.verified_handout_sha], [true, h2, null]);
 });
 
 /**
@@ -720,7 +725,7 @@ syncTest("a merge that brings the last sync's commit along doesn't verify a bran
   const result = await sync(gh, row, h2);
   assertMerged();
   assertEquals([result.merged, result.verifiable_delivery], [true, undefined]);
-  assertEquals([result.verified_delivered_handout_sha, row.verified_handout_sha], [undefined, h1]);
+  assertEquals([result.verified_delivered_handout_sha, row.verified_handout_sha], [undefined, null]);
   assertEquals([row.synced_handout_sha, row.synced_repo_sha], [h2, gh.refs.get("dev")]);
 });
 
@@ -751,7 +756,7 @@ for (const isRecorded of [false, true]) {
     assertMerged();
     const retry = await sync(gh, row, h2);
     assertEquals([retry.merged ?? false, retry.no_changes ?? false], [isRecorded, !isRecorded]);
-    assertEquals([retry.verified_delivered_handout_sha, row.verified_handout_sha], [undefined, h1]);
+    assertEquals([retry.verified_delivered_handout_sha, row.verified_handout_sha], [undefined, null]);
     assertEquals([row.synced_handout_sha, row.synced_repo_sha], [h2, gh.refs.get("dev")]);
   });
 }
@@ -790,7 +795,7 @@ for (const isMergedBySync of [true, false]) {
     const merge = gh.refs.get("dev")!;
     assertEquals(gh.parents.get(merge), [second, gh.pulls[0].head.sha]);
     assertEquals(gh.commits.get(merge), { "A.txt": { text: "a3\n", mode: "100644" } });
-    assertEquals([row.synced_handout_sha, row.verified_handout_sha], [h3, h1]);
+    assertEquals([row.synced_handout_sha, row.verified_handout_sha], [h3, null]);
   });
 }
 
@@ -824,6 +829,7 @@ for (const how of ["the sync merges it", "its event arrives", "a sync finds it m
         assertEquals([args.p_synced_handout_sha, args.p_synced_repo_sha], [h2, gh.refs.get("main")]);
         assertEquals("p_verified_handout_sha" in args, false);
         verified = deliveredSha ?? undefined;
+        recordCommits(row, args.p_synced_repo_sha, deliveredSha);
       } else {
         const result = await sync(gh, row, h2);
         assertEquals([result.merged, row.synced_handout_sha], [true, h2]);
@@ -833,7 +839,7 @@ for (const how of ["the sync merges it", "its event arrives", "a sync finds it m
     const merge = gh.refs.get("main")!;
     assertEquals([gh.parents.get(merge)![0], gh.compare(main, merge)], [replaced, "ahead"]);
     assertEquals(gh.commits.get(merge)!["B.txt"], undefined);
-    assertEquals([verified, row.verified_handout_sha], [undefined, h1]);
+    assertEquals([verified, row.verified_handout_sha], [undefined, null]);
   });
 }
 
@@ -846,7 +852,7 @@ syncTest("a branch that got the sync's commit by a merge into a replaced history
   };
   const result = await sync(gh, row, h2);
   assertEquals([result.no_changes, gh.compare(main, gh.refs.get("main")!)], [true, "ahead"]);
-  assertEquals([row.synced_handout_sha, row.verified_handout_sha], [h2, h1]);
+  assertEquals([row.synced_handout_sha, row.verified_handout_sha], [h2, null]);
 });
 
 syncTest(
@@ -1109,7 +1115,7 @@ for (const how of ["its event arrives", "a sync finds it", "a sync finds it, wit
     } else {
       const result = await sync(gh, row, h2);
       assertEquals([result.merged, result.verified_delivered_handout_sha], [true, undefined]);
-      assertEquals([row.synced_handout_sha, row.verified_handout_sha], [h2, h1]);
+      assertEquals([row.synced_handout_sha, row.verified_handout_sha], [h2, null]);
     }
   });
 }
@@ -1210,7 +1216,7 @@ for (const [what, student, isListed, text] of [
     const { gh, h1, h2, row } = await setUp();
     const result = await sync(gh, row, h2);
     assertEquals([result.merged, gh.commits.get(gh.refs.get("main")!)!["run.sh"]], [true, { text, mode: "100644" }]);
-    assertEquals([result.verified_delivered_handout_sha, row.verified_handout_sha], [undefined, h1]);
+    assertEquals([result.verified_delivered_handout_sha, row.verified_handout_sha], [undefined, null]);
     // Nor for the event about that merge, before or after the sync recorded it.
     assertEquals(
       deliveredHandoutSha(mergeEvent(gh, gh.pulls[0]), row.sync_data, { baseAncestryConfirmed: true }),
@@ -1262,7 +1268,7 @@ for (const isPushedTo of [false, true]) {
     // The student's line is still there, so the file isn't the handout's.
     const result = await sync(gh, row, h2);
     assertEquals([result.pr_number, result.merged, result.repo_head_sha], [pull.number, true, undefined]);
-    const verified = isPushedTo ? h1 : h2;
+    const verified = isPushedTo ? null : h2;
     const recorded = [row.synced_handout_sha, row.synced_repo_sha, row.verified_handout_sha];
     assertEquals(recorded, [h2, pull.merge_commit_sha, verified]);
     assertEquals(await webhookUpdate(gh, row, pull), null, "the event has nothing left to record");
@@ -1367,7 +1373,7 @@ for (const isPushedTo of [false, true]) {
       assertEquals([result.no_changes, result.repo_head_sha], [true, gh.refs.get("main")]);
       assertEquals([row.synced_handout_sha, row.synced_repo_sha], [h2, gh.refs.get("main")]);
       // The head that is recorded is verified only when it has the handout's version.
-      assertEquals(row.verified_handout_sha, later === "edited\n" ? h1 : h2);
+      assertEquals(row.verified_handout_sha, later === "edited\n" ? null : h2);
       assertEquals(gh.refs.get(branchFor(h2)), isPushedTo ? theirs : undefined);
     });
   }
@@ -1439,7 +1445,7 @@ syncTest("the recorded pull request, merged, moves the commits to its merge", as
   await sync(gh, row, h2);
   assertEquals(
     [row.synced_handout_sha, row.synced_repo_sha, row.verified_handout_sha],
-    [h2, pull.merge_commit_sha, h1]
+    [h2, pull.merge_commit_sha, null]
   );
 });
 
@@ -1491,13 +1497,13 @@ for (const isApplied of [false, true]) {
     assertEquals([partial.merged, partial.unresolved_paths], [false, ["A.txt"]]);
     gh.merge(gh.pulls[0]);
     await sync(gh, row, h2);
-    assertEquals([row.synced_handout_sha, row.verified_handout_sha], [h2, h1]);
+    assertEquals([row.synced_handout_sha, row.verified_handout_sha], [h2, null]);
 
     const h3 = await gh.commit({ "A.txt": "a2\n", "B.txt": "b3\n" });
     if (isApplied) gh.refs.set("main", await gh.commit({ "A.txt": "mine\n", "B.txt": "b3\n" }));
     const clean = await sync(gh, row, h3);
     assertEquals([clean.no_changes ?? false, clean.unresolved_paths], [isApplied, undefined]);
-    assertEquals([row.synced_handout_sha, row.verified_handout_sha], [h3, h1]);
+    assertEquals([row.synced_handout_sha, row.verified_handout_sha], [h3, null]);
 
     // Once A is there too, the whole trees agree, and that is proof without a verified start.
     gh.refs.set("main", await gh.commit({ "A.txt": "a2\n", "B.txt": "b4\n" }));

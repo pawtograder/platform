@@ -63,6 +63,8 @@ class Lab {
   confirm: () => Promise<void> = () => Promise.resolve();
   recipients: () => Promise<void> = () => Promise.resolve();
   assertHeld: () => void = () => {};
+  /** Runs before the source is fetched. */
+  beforeSource: () => Promise<unknown> = () => Promise.resolve();
   /** Numbers of the pull requests read one by one. */
   readPrs: number[] = [];
   /** Runs when a pull request is read by its number. */
@@ -82,12 +84,21 @@ class Lab {
     return this.input.job;
   }
 
+  /** Nothing is known about the handout under the source's files, as for a repository from before this was recorded. */
+  forgetSourceHandout() {
+    this.job.source_handout_sha = null;
+    Object.assign(this.input.source, { provisioningHandoutSha: null, verifiedHandoutSha: null });
+  }
+
   /** One attempt. What `persistPlan` and `updateMetadata` write is seen by the next one. */
   run() {
     return seedRepo(
       this.input,
       {
-        credentialsFor: () => Promise.resolve({}),
+        credentialsFor: async (role) => {
+          if (role === "source") await this.beforeSource();
+          return {};
+        },
         persistPlan: (plan: SeedPlan) => {
           if (this.job.planned_result_sha !== null) return Promise.resolve(false);
           Object.assign(this.job, plan);
@@ -235,7 +246,13 @@ async function lab(opts: Options, fn: (lab: Lab) => Promise<void>) {
         trigger_submission: false,
         ...opts.job
       },
-      source: { repository: SOURCE, provisioningBaseSha: source.base },
+      source: {
+        repository: SOURCE,
+        provisioningBaseSha: source.base,
+        provisioningHandoutSha: h[sourceAt],
+        verifiedHandoutSha: h[sourceAt],
+        syncedRepoSha: source.base
+      },
       target: {
         repository: TARGET,
         provisioningBaseSha: target.base,
@@ -333,7 +350,7 @@ gitTest(
   { sourceWork: null },
   async (l) => {
     l.input.source.provisioningBaseSha = null;
-    l.job.source_handout_sha = null;
+    l.forgetSourceHandout();
     assertEquals((await l.run()).status, "completed");
   }
 );
@@ -391,7 +408,7 @@ gitTest(
 );
 
 gitTest("seed_main: an unknown handout clears the old provenance", {}, async (l) => {
-  l.job.source_handout_sha = null;
+  l.forgetSourceHandout();
   const out = await l.run();
   assertEquals(l.metadata, [{ syncedRepoSha: out.resultSha!, handoutSha: null, desiredHandoutSha: null }]);
   assertEquals(out.needsHandoutSync, true);
@@ -1043,7 +1060,7 @@ for (const [label, clear] of [
     "original handout",
     (l: Lab) => ((l.input.target.provisioningHandoutSha = null), (l.input.target.verifiedHandoutSha = null))
   ],
-  ["source handout", (l: Lab) => (l.job.source_handout_sha = null)]
+  ["source handout", (l: Lab) => l.forgetSourceHandout()]
 ] as const) {
   gitTest(`import: an unknown ${label} fails closed, even with synced_repo_sha set`, IMPORT, async (l) => {
     clear(l);
@@ -1071,7 +1088,7 @@ gitTest(
   { ...IMPORT, job: { import_mode: "orphan_branch" } },
   async (l) => {
     l.input.target.provisioningBaseSha = null;
-    l.job.source_handout_sha = null;
+    l.forgetSourceHandout();
     assertEquals((await l.run()).status, "completed");
     assertEquals(await l.target.ref(BRANCH), l.shas.S);
   }
@@ -1106,12 +1123,215 @@ gitTest("import: crash after push, then merged and the branch deleted", IMPORT, 
   assertEquals(await l.target.ref(BRANCH), null);
 });
 
+gitTest("import: a target that moved after the publish is not imported into", IMPORT, async (l) => {
+  const approved = l.shas.T;
+  l.job.expected_target_sha = approved;
+  await l.target.commitOn("main", { ...V1, "mine.py": "1\n" }, { message: "pushed since\n" });
+  const before = await l.target.refs();
+  const out = await l.run();
+  assertEquals(out.status, "target_diverged");
+  assertStringIncludes(out.error!, approved);
+  assertEquals([l.job.expected_target_sha, l.job.planned_result_sha], [approved, null]);
+  assertEquals([l.events, await l.target.refs()], [[], before]);
+});
+
+gitTest("import: the approved commit stays once the import is planned", IMPORT, async (l) => {
+  const approved = l.shas.T;
+  l.job.expected_target_sha = approved;
+  await l.crash("plan");
+  // Planned for the approved commit. An import replaces nothing, so what is pushed from here on doesn't stop it.
+  await l.target.commitOn("main", { ...V1, "mine.py": "1\n" }, { message: "pushed since\n" });
+  assertEquals([(await l.run()).status, l.job.expected_target_sha], ["completed", approved]);
+});
+
 gitTest("import: a planned branch someone else moved is left alone", IMPORT, async (l) => {
   await l.crash("plan");
   await l.target.setRef(BRANCH, l.shas.T);
   assertEquals((await l.run()).status, "target_diverged");
   assertEquals(await l.target.ref(BRANCH), l.shas.T);
 });
+
+// ---------------------------------------------------------------------------------------------
+// The handout under the approved commit (ADR 1 §3.1)
+// ---------------------------------------------------------------------------------------------
+
+const UNKNOWN = { job: { source_handout_sha: null } };
+
+/** The source syncs to H2 on top of the student's commit, and the student goes on. */
+async function syncSource(l: Lab) {
+  const synced = await l.source.commitOn(
+    "trunk",
+    { ...WORK, "main.py": lines([1, "handout fix"], [12, "student work"]), "README.md": "v2\n" },
+    { message: "sync\n" }
+  );
+  Object.assign(l.input.source, { syncedRepoSha: synced, verifiedHandoutSha: l.h[2] });
+  const later = await l.source.commitOn(
+    "trunk",
+    { ...WORK, "main.py": lines([1, "handout fix"], [12, "student work"]), "README.md": "v2\n", "later.py": "1\n" },
+    { message: "later\n" }
+  );
+  return { synced, later };
+}
+
+for (const targetAt of [1, 2] as const) {
+  gitTest(
+    `provenance: student commits on the starting commit are on its handout, and import onto handout ${targetAt}`,
+    { ...IMPORT, ...UNKNOWN, targetAt, targetWork: { ...(targetAt === 1 ? V1 : V2), "mine.py": "1\n" } },
+    async (l) => {
+      const out = await l.run();
+      assertEquals([out.status, l.job.source_handout_sha], ["completed", l.h[1]], out.error);
+      assertEquals(l.job.effective_handout_sha, l.h[targetAt]);
+      assertEquals(await l.parents((await l.target.ref(BRANCH))!), [l.shas.targetBase, l.shas.S]);
+      const merged = await mergeInto(l, BRANCH);
+      assert(merged["mine.py"] && merged["answer.py"]);
+      const C = (await l.target.ref(BRANCH))!;
+      const main = targetAt === 1 ? lines([12, "student work"]) : lines([1, "handout fix"], [12, "student work"]);
+      assertEquals(await l.target.show(C, "main.py"), main);
+    }
+  );
+}
+
+gitTest("provenance: a repository that was never synced counts from its starting commit", UNKNOWN, async (l) => {
+  l.input.source.syncedRepoSha = null;
+  assertEquals([(await l.run()).status, l.job.source_handout_sha], ["completed", l.h[1]]);
+  assertEquals(l.metadata[0].handoutSha, l.h[1]);
+});
+
+gitTest(
+  "provenance: a fork split merges the target's newer handout in",
+  { ...UNKNOWN, fork: true, targetAt: 2 },
+  async (l) => {
+    assertEquals((await l.run()).status, "completed");
+    assertEquals([l.job.source_handout_sha, l.job.effective_handout_sha], [l.h[1], l.h[2]]);
+    assertEquals(await l.target.show((await l.main())!, "main.py"), lines([1, "handout fix"], [12, "student work"]));
+  }
+);
+
+for (const which of ["synced", "later"] as const) {
+  gitTest(`provenance: after a sync, the ${which} commit is on the new handout`, UNKNOWN, async (l) => {
+    l.job.source_sha = (await syncSource(l))[which];
+    assertEquals([(await l.run()).status, l.job.source_handout_sha], ["completed", l.h[2]]);
+  });
+}
+
+gitTest("provenance: a commit from before the last sync has an unknown handout", UNKNOWN, async (l) => {
+  await syncSource(l);
+  assertEquals(l.job.source_sha, l.shas.S);
+  const out = await l.run();
+  assertEquals([out.status, l.job.source_handout_sha, l.job.effective_handout_sha], ["completed", null, null]);
+  // Nothing newer than it is claims to be there, so the target is synced again.
+  assertEquals([l.metadata[0].handoutSha, out.needsHandoutSync], [null, true]);
+});
+
+gitTest("provenance: so an import of it fails closed", { ...IMPORT, ...UNKNOWN }, async (l) => {
+  await syncSource(l);
+  assertEquals((await l.run()).status, "handout_conflict");
+  assertEquals([await l.target.ref(BRANCH), l.job.source_handout_sha], [null, null]);
+});
+
+gitTest("provenance: the starting commit keeps its handout after a sync", { ...UNKNOWN, targetAt: 2 }, async (l) => {
+  await syncSource(l);
+  l.job.source_sha = l.shas.sourceBase;
+  assertEquals([(await l.run()).status, l.job.source_handout_sha], ["completed", l.h[1]]);
+});
+
+gitTest("provenance: a repository without any is unknown", UNKNOWN, async (l) => {
+  l.forgetSourceHandout();
+  assertEquals([(await l.run()).status, l.job.source_handout_sha], ["completed", null]);
+});
+
+gitTest("provenance: a reference on another line of history says nothing about the commit", UNKNOWN, async (l) => {
+  // The last sync went onto a branch beside the approved commit, which a later merge brought in next to it.
+  const beside = await l.source.commit({ ...V2, "x.py": "1\n" }, { parents: [l.shas.sourceBase], message: "sync\n" });
+  const work = await l.source.commit({ ...WORK, "y.py": "1\n" }, { parents: [l.shas.S], message: "work\n" });
+  await l.source.setRef("refs/heads/beside", beside);
+  await l.source.setRef("refs/heads/trunk", work);
+  l.job.source_sha = work;
+  Object.assign(l.input.source, { syncedRepoSha: beside, verifiedHandoutSha: l.h[2] });
+  // Only the approved commit's history is fetched, so the reference is put into the worker's repository by hand. Being
+  // there must not be enough.
+  let isThere = false;
+  l.beforeSource = async () => {
+    for await (const { name } of Deno.readDir(l.fx.jobsDir)) {
+      await l.source.git(["push", "-q", `${l.fx.jobsDir}/${name}`, `${beside}:refs/heads/beside`]);
+      isThere = true;
+    }
+  };
+  assertEquals([(await l.run()).status, l.job.source_handout_sha], ["completed", null]);
+  assert(isThere);
+});
+
+gitTest(
+  "provenance: an import retries from the unknown handout that was saved",
+  { ...IMPORT, ...UNKNOWN },
+  async (l) => {
+    l.forgetSourceHandout();
+    l.job.import_mode = "orphan_branch";
+    await l.crash("plan");
+    const planned = l.job.planned_result_sha;
+    assertEquals([l.job.source_handout_sha, planned], [null, l.shas.S]);
+    Object.assign(l.input.source, { syncedRepoSha: l.shas.S, verifiedHandoutSha: l.h[2] });
+    const out = await l.run();
+    assertEquals([out.status, out.resultSha, l.job.source_handout_sha], ["completed", planned, null]);
+  }
+);
+
+gitTest(
+  "provenance: an import retries from the handout that was derived and saved, whatever the source says by then",
+  { ...IMPORT, ...UNKNOWN, targetAt: 2 },
+  async (l) => {
+    await l.crash("plan");
+    const planned = l.job.planned_result_sha;
+    assertEquals([l.job.source_handout_sha, l.job.effective_handout_sha], [l.h[1], l.h[2]]);
+    // Derived again it would be H2, and then the handout's change would not be merged in.
+    Object.assign(l.input.source, { syncedRepoSha: l.shas.S, verifiedHandoutSha: l.h[2] });
+    const out = await l.run();
+    assertEquals([out.status, out.resultSha, await l.target.ref(BRANCH)], ["completed", planned, planned]);
+    assertEquals(l.job.source_handout_sha, l.h[1]);
+  }
+);
+
+for (const known of [true, false]) {
+  gitTest(
+    `provenance: a fork synced to an unverified handout gets no files of ${known ? "a known" : "another unknown"} one`,
+    { fork: true, ...(known ? {} : UNKNOWN) },
+    async (l) => {
+      // A sync that could not be verified clears verified_handout_sha. The target may hold newer handout changes, which
+      // the source's files would revert. That both handouts are unknown doesn't make them the same.
+      if (!known) l.forgetSourceHandout();
+      const synced = await l.target.commitOn("main", V2, { message: "sync\n" });
+      l.job.expected_target_sha = synced;
+      Object.assign(l.input.target, { syncedRepoSha: synced, verifiedHandoutSha: null });
+      assertEquals((await l.run()).status, "handout_conflict");
+      assertEquals(await l.main(), synced);
+      assertEquals([l.job.planned_result_sha, l.job.planned_tree_sha], [null, null]);
+    }
+  );
+}
+
+gitTest("provenance: the handout that was known at the publish is kept", {}, async (l) => {
+  l.input.source.verifiedHandoutSha = l.h[2];
+  await l.run();
+  assertEquals(l.job.source_handout_sha, l.h[1]);
+});
+
+for (const known of [true, false]) {
+  gitTest(
+    `provenance: a retry rebuilds from the ${known ? "" : "un"}known handout that was saved`,
+    { ...UNKNOWN, ...(known ? { fork: true, targetAt: 2 as const } : {}) },
+    async (l) => {
+      if (!known) l.forgetSourceHandout();
+      await l.crash("plan");
+      const saved = known ? l.h[1] : null;
+      assertEquals(l.job.source_handout_sha, saved);
+      // The source was synced since. Derived again, the handout would be another one.
+      Object.assign(l.input.source, { syncedRepoSha: l.shas.S, verifiedHandoutSha: l.h[2] });
+      const out = await l.run();
+      assertEquals([out.status, out.resultSha], ["completed", l.job.planned_result_sha]);
+      assertEquals([l.job.source_handout_sha, await l.main()], [saved, l.job.planned_result_sha]);
+    }
+  );
+}
 
 // ---------------------------------------------------------------------------------------------
 

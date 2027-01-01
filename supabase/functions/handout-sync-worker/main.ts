@@ -31,7 +31,8 @@
  * - Shadow copies (`envelope.shadow`) never reach `processEnvelope`. They run the
  *   plan only, with read-only tokens, and record the prediction in `handout_sync_shadow_results`.
  * - `/healthz` on `HANDOUT_SYNC_METRICS_PORT`: whether the poll loop is still turning, not whether
- *   any job is making progress, so a 14-minute push is not "unhealthy". `/metrics` on the same
+ *   any job is making progress, so a 14-minute push is not "unhealthy". `/readyz` also asks GitHub and
+ *   Forgejo whether they accept the worker's credentials. `/metrics` on the same
  *   port: the `pawtograder_handout_sync_*` series listed in `metrics.ts`.
  *
  * FENCING. `processEnvelope` cannot be cancelled, and its error path requeues and archives. A job
@@ -74,6 +75,7 @@ import {
 } from "../_shared/seedWebhookReconcile.ts";
 import { ackHandoutMessage, processEnvelope } from "../github-async-worker/index.ts";
 import { WorkerMetrics } from "./metrics.ts";
+import { type ProviderChecks, type ProviderReadiness, ProviderReadinessCache, providersReady } from "./readiness.ts";
 
 // ---------------------------------------------------------------------------------------------
 // Configuration
@@ -107,7 +109,7 @@ export interface WorkerConfig {
   maxRepoKib: number;
   /** `HANDOUT_SYNC_MAX_MERGE_BYTES` (§5.5). */
   maxMergeBytes: number;
-  /** `HANDOUT_SYNC_METRICS_PORT`: `/healthz` and `/metrics`. */
+  /** `HANDOUT_SYNC_METRICS_PORT`: `/healthz`, `/readyz` and `/metrics`. */
   metricsPort: number;
   /** How long the loop sleeps when the queue is empty or every slot is busy. Not an env knob. */
   idlePollMs: number;
@@ -265,6 +267,8 @@ export interface WorkerTestHooks {
   seed?: SeedMessageContext["testOnly"];
   /** Replaces the interval, or the GitHub calls, of the seed pull request sweep. */
   seedPullRequests?: { everyMs?: number } & Partial<SeedPullRequestSweepDeps>;
+  /** Replaces the calls to GitHub and Forgejo behind `/readyz`. */
+  providers?: Partial<ProviderChecks>;
 }
 
 class RunningJob {
@@ -350,6 +354,9 @@ export class HandoutSyncWorker {
   /** Which queue is read first. Flips every tick. */
   #seedFirst = false;
   #evicting = false;
+  /** Whether the last read of each queue worked. Empty until the first one. */
+  readonly #queueReads = new Map<QueueName, boolean>();
+  readonly #providers: ProviderReadinessCache;
   readonly metrics = new WorkerMetrics();
   #workBytes: number | null = null;
   #workBytesAtMs = 0;
@@ -364,6 +371,7 @@ export class HandoutSyncWorker {
     this.#templateCache = new TemplateCache(`${config.workDir}/templates`);
     this.#scope = new Sentry.Scope();
     this.#scope.setTag("function", "handout_sync_worker");
+    this.#providers = new ProviderReadinessCache((event) => this.#log(event), this.testOnly.providers);
   }
 
   /** A service-role client whose every request is refused once `fenced()` is true. */
@@ -433,6 +441,22 @@ export class HandoutSyncWorker {
     return { ok: true, reason: `ok, ${this.#jobs.size}/${this.#config.concurrency} jobs` };
   }
 
+  /**
+   * `/readyz`: whether a seed or sync that is queued now would be picked up, and could sign in to its git host. Unlike
+   * `healthy`, it says so when a queue can't be read, and it asks the hosts (at most once a minute, or every 10 seconds
+   * while one is not ready). For people and deployment checks, not for a Kubernetes probe: restarting the pod, or taking
+   * it out of service, repairs neither a credential nor an outage of GitHub.
+   */
+  async readiness(): Promise<{ ok: boolean; queue_active: boolean; providers: ProviderReadiness }> {
+    const providers = await this.#providers.get();
+    // Both by name: a job from the first queue can take the last slot before the second one was ever read.
+    const queue_active =
+      this.healthy().ok &&
+      this.#queueReads.get(HANDOUT_SYNC_QUEUE) === true &&
+      this.#queueReads.get(REPOSITORY_SEED_QUEUE) === true;
+    return { ok: queue_active && providersReady(providers), queue_active, providers };
+  }
+
   /** Starts SIGTERM's drain. Idempotent. */
   stop(): void {
     if (this.#stop.signal.aborted) return;
@@ -491,7 +515,9 @@ export class HandoutSyncWorker {
         if (read >= free || this.#stop.signal.aborted) break;
         try {
           read += await this.#readAndStart(queue, free - read);
+          this.#queueReads.set(queue, true);
         } catch (e) {
+          this.#queueReads.set(queue, false);
           // One queue's failure must not stop the other from being read.
           this.#log({ msg: "queue read failed", queue, error: describeError(e) });
           Sentry.captureException(e, this.#scope);
@@ -967,7 +993,7 @@ function shadowError(error: string): ShadowPrediction {
 // ---------------------------------------------------------------------------------------------
 
 /**
- * Runs the worker until SIGTERM or SIGINT has drained it, serving `/healthz` meanwhile. Returns
+ * Runs the worker until SIGTERM or SIGINT has drained it, serving `/healthz`, `/readyz` and `/metrics` meanwhile. Returns
  * the process exit code. Tests call this with `testOnly`; the entry point below never does.
  */
 export async function runWorker(config: WorkerConfig, testOnly: WorkerTestHooks = {}): Promise<number> {
@@ -975,11 +1001,15 @@ export async function runWorker(config: WorkerConfig, testOnly: WorkerTestHooks 
   const onSignal = () => worker.stop();
   Deno.addSignalListener("SIGTERM", onSignal);
   Deno.addSignalListener("SIGINT", onSignal);
-  const server = Deno.serve({ port: config.metricsPort, hostname: "0.0.0.0", onListen: () => {} }, (req) => {
+  const server = Deno.serve({ port: config.metricsPort, hostname: "0.0.0.0", onListen: () => {} }, async (req) => {
     const { pathname } = new URL(req.url);
     if (pathname === "/healthz") {
       const { ok, reason } = worker.healthy();
       return new Response(`${reason}\n`, { status: ok ? 200 : 503, headers: { "Cache-Control": "no-store" } });
+    }
+    if (pathname === "/readyz") {
+      const readiness = await worker.readiness();
+      return Response.json(readiness, { status: readiness.ok ? 200 : 503, headers: { "Cache-Control": "no-store" } });
     }
     if (pathname === "/metrics") {
       // Prometheus sends Accept-Encoding: gzip. Deno.serve did not compress this response on its

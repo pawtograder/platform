@@ -51,6 +51,7 @@ export interface SeedJob {
   target_default_branch: string | null;
   /** Required. The approved commit: the engine never picks one itself. */
   source_sha: string | null;
+  /** The handout under `source_sha`. Null until it is known: the first attempt derives it and saves it with the plan. */
   source_handout_sha: string | null;
   effective_handout_sha: string | null;
   expected_target_sha: string | null;
@@ -66,7 +67,13 @@ export interface SeedJob {
 
 export interface SeedRepoInput {
   job: SeedJob;
-  source: { repository: string; provisioningBaseSha: string | null };
+  source: {
+    repository: string;
+    provisioningBaseSha: string | null;
+    provisioningHandoutSha: string | null;
+    verifiedHandoutSha: string | null;
+    syncedRepoSha: string | null;
+  };
   target: {
     repository: string;
     provisioningBaseSha: string | null;
@@ -88,6 +95,8 @@ export type SeedRole = "source" | "target" | "handout";
 /** Everything needed to rebuild the commit, written once before any push. */
 export interface SeedPlan {
   source_sha: string;
+  source_handout_sha: string | null;
+  /** The target's head the plan is for. The same as the job's, when the instructor approved one. */
   expected_target_sha: string;
   effective_handout_sha: string | null;
   planned_result_sha: string;
@@ -260,6 +269,8 @@ class Seeder {
   readonly #contexts = new Map<SeedRole, Promise<GitContext>>();
   /** Whether the source holds nothing but the handout. Decided before the target's objects are here. */
   #sourceIsUntouched = false;
+  /** The job's, or the derived one. A saved plan is rebuilt from the one saved with it, also when that is null. */
+  #sourceHandoutSha: string | null;
 
   constructor(
     private readonly input: SeedRepoInput,
@@ -267,6 +278,7 @@ class Seeder {
     private readonly ctx: SeedRepoContext,
     private readonly gitDir: string
   ) {
+    this.#sourceHandoutSha = input.job.source_handout_sha;
     this.local = {
       home: gitDir,
       signal: ctx.signal,
@@ -291,15 +303,22 @@ class Seeder {
     // The source first, while the scratch repository is empty. The two can share history, and a commit that only the
     // target has must not pass for one of the source's.
     await this.#fetch("source", sourceSha);
-    if (job.planned_result_sha === null) this.#sourceIsUntouched = await this.#isUntouched(sourceSha);
+    if (job.planned_result_sha === null) {
+      this.#sourceHandoutSha ??= await this.#deriveSourceHandout(sourceSha);
+      this.#sourceIsUntouched = await this.#isUntouched(sourceSha);
+    }
     await this.#fetch("target", head.sha);
     return job.mode === "seed_main" ? await this.#seedMain(head, sourceSha) : await this.#importBranch(head, sourceSha);
   }
 
-  /** A seed replaces only the commit the instructor saw, or the one Pawtograder made for a new repository. */
+  /**
+   * A seed replaces only the commit the instructor saw, or the one Pawtograder made for a new repository. An import
+   * replaces nothing, but it was approved for the commit the instructor saw, too. Without one, the target was not there
+   * yet, and the import goes onto whatever its members have by now.
+   */
   #checkApprovedHead(head: Head): SeedOutcome | null {
     const { job, target } = this.input;
-    if (job.mode !== "seed_main") return null;
+    if (job.mode === "import_branch" && job.expected_target_sha === null) return null;
     const expected = job.expected_target_sha ?? target.provisioningBaseSha;
     if (expected === null) {
       return stop(
@@ -345,6 +364,7 @@ class Seeder {
     if ("status" in draft) return draft;
     const plan: SeedPlan = {
       source_sha: sourceSha,
+      source_handout_sha: this.#sourceHandoutSha,
       expected_target_sha: head.sha,
       effective_handout_sha: draft.handoutSha,
       planned_result_sha: draft.commit,
@@ -365,11 +385,16 @@ class Seeder {
    */
   async #draftMain(targetSha: string, sourceSha: string, sourceTree: string): Promise<Draft | SeedOutcome> {
     const { job, target, forkMode } = this.input;
-    const from = job.source_handout_sha;
-    const to = target.verifiedHandoutSha ?? target.provisioningHandoutSha;
+    const from = this.#sourceHandoutSha;
+    // The handout it started from is still its handout only while nothing was synced or copied into it. A later sync whose
+    // handout could not be verified leaves it unknown.
+    const neverSynced = target.syncedRepoSha === null || target.syncedRepoSha === target.provisioningBaseSha;
+    const to = target.verifiedHandoutSha ?? (neverSynced ? target.provisioningHandoutSha : null);
     let tree = sourceTree;
     let handoutSha = from;
-    if (forkMode && from !== to && !(await isAncestor(this.gitDir, targetSha, sourceSha, this.local))) {
+    // Two unknown revisions are not known to be the same one.
+    const isSameHandout = from !== null && from === to;
+    if (forkMode && !isSameHandout && !(await isAncestor(this.gitDir, targetSha, sourceSha, this.local))) {
       if (from === null || to === null) {
         return stop(
           "handout_conflict",
@@ -426,8 +451,8 @@ class Seeder {
 
     const sourceTree = await this.#tree(sourceSha);
     let tree: string | null = sourceTree;
-    if (job.effective_handout_sha !== job.source_handout_sha) {
-      const from = job.source_handout_sha;
+    if (job.effective_handout_sha !== this.#sourceHandoutSha) {
+      const from = this.#sourceHandoutSha;
       const to = job.effective_handout_sha;
       tree =
         from !== null && to !== null && (await this.#fetchHandout(from)) && (await this.#fetchHandout(to))
@@ -640,6 +665,7 @@ class Seeder {
     }
     await this.#persist({
       source_sha: sourceSha,
+      source_handout_sha: this.#sourceHandoutSha,
       expected_target_sha: head.sha,
       effective_handout_sha: draft.handoutSha,
       planned_result_sha: draft.commit,
@@ -660,7 +686,7 @@ class Seeder {
   async #draftImport(targetSha: string, sourceSha: string): Promise<Draft | SeedOutcome> {
     const { job, target } = this.input;
     const tree = await this.#tree(sourceSha);
-    const from = job.source_handout_sha;
+    const from = this.#sourceHandoutSha;
     const original = target.provisioningHandoutSha;
     const current = target.verifiedHandoutSha ?? original;
     const base =
@@ -728,7 +754,7 @@ class Seeder {
     if (planned === sourceSha) return sourceSha;
     const { job, target } = this.input;
     let tree: string | null = await this.#tree(sourceSha);
-    const from = job.source_handout_sha;
+    const from = this.#sourceHandoutSha;
     const to = job.effective_handout_sha;
     if (tree !== plannedTree && from !== null && to !== null) {
       const fetched = (await this.#fetchHandout(from)) && (await this.#fetchHandout(to));
@@ -775,6 +801,22 @@ class Seeder {
 
   // -- Shared ---------------------------------------------------------------------------------
 
+  /**
+   * The handout under the approved commit (ADR 1 §3.1). The source's verified handout counts only for its last synced
+   * commit, or the one it started from when it was never synced, and for what was built on that. A commit from before a
+   * sync doesn't have that handout. Its own is then known only if it is the starting commit. `synced_handout_sha` is
+   * never used, because it is also written for a handout that nobody checked.
+   */
+  async #deriveSourceHandout(sourceSha: string): Promise<string | null> {
+    const { provisioningBaseSha, provisioningHandoutSha, verifiedHandoutSha, syncedRepoSha } = this.input.source;
+    const reference = syncedRepoSha ?? provisioningBaseSha;
+    // Only the source's history up to `sourceSha` has been fetched, so a reference that isn't here is not an ancestor.
+    if (verifiedHandoutSha !== null && reference !== null && (await this.#contains(reference, sourceSha))) {
+      return verifiedHandoutSha;
+    }
+    return sourceSha === provisioningBaseSha ? provisioningHandoutSha : null;
+  }
+
   /** True only when provenance proves that the source holds nothing but the handout. */
   async #isUntouched(sourceSha: string): Promise<boolean> {
     const base = this.input.source.provisioningBaseSha;
@@ -786,7 +828,7 @@ class Seeder {
         (await revListCount(this.gitDir, sourceSha, base, this.local)) === 0
       );
     }
-    const handout = this.input.job.source_handout_sha;
+    const handout = this.#sourceHandoutSha;
     return (
       handout !== null &&
       (await this.#fetchHandout(handout)) &&

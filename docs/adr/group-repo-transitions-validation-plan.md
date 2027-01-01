@@ -136,6 +136,7 @@ pre-existing assignments. Therefore:
 2. **Hard host, org, & origin validation:** Validate all endpoint origins (`--app-url`, `--api-url`,
    `--forgejo-url`), target `classes.github_org`, and `classes.forgejo_org` against an explicit
    staging allowlist before any mutation (refusing production hosts unconditionally).
+   `--cleanup-manifest` makes the same checks, of the manifest and of the class as it is now.
 3. **Run-owned fixtures & real student credentials:**
    - Every run generates a unique run tag `e2e-1278-<YYYYMMDD-HHMMSS>-<short-rand>`. Every
      assignment, handout repo, grader/solution repo, group, and synthetic student enrollment is
@@ -152,7 +153,11 @@ pre-existing assignments. Therefore:
      mutation** (recording `run_tag`, `class_id`, every created `assignment_id`, `repository_id`,
      remote GitHub/Forgejo repo full names, handout/grader repos, and synthetic `user_id`s).
    - Before deleting anything, cleanup verifies that every assignment ID, repository ID, and remote
-     repo name matches the manifest's `run_tag` ownership and expected repository sets.
+     repo name matches the manifest's `run_tag` ownership and expected repository sets. This comes before the
+     first change to the assignment and again right before the delete. It includes the handout and grader the
+     assignment refers to, because the delete RPC archives whatever those are.
+   - A remote repository is bound to its numeric ID while its original name still finds it. Cleanup refuses an
+     ID that finds anything but that repository, under its original name or the name archiving gives it.
    - Teardown settles/closes any open seed PRs, waits for in-flight jobs to become terminal,
      unreleases any released reviews (since `delete_assignment_with_all_data` refuses released
      reviews at `20261226110000:3021-3026`), and calls `delete_assignment_with_all_data` passing
@@ -178,7 +183,9 @@ Before creating any assignment, `preflight.ts` asserts:
 3. **Seed-specific worker canary (not `/healthz` alone!):** `/healthz` (`handout-sync-worker/main.ts:25-29`)
    only proves poll-loop liveness. Preflight verifies `deploy/pawtograder-handout-sync-worker` has
    `readyReplicas >= 1` (when `--namespace` is passed) AND runs a lightweight canary check proving
-   the worker is actively draining `pgmq.q_repository_seed` with Forgejo/GitHub auth configured.
+   the worker is actively draining `pgmq.q_repository_seed`. The canary names a job that doesn't exist, so
+   it says nothing about credentials. A separate check reads the worker's `/readyz` inside its pod (with
+   `--namespace`) and fails unless each requested provider is `ready`. Without `--namespace` it only warns.
 4. Instructor magic-link session login succeeds against `--app-url`.
 
 ### 4. Live E2E Scenario Matrix (Executed on BOTH Live GitHub and Live Forgejo)

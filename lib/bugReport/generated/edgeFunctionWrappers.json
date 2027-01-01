@@ -46,6 +46,7 @@
   "proctor-undo-check-in": ["proctorUndoCheckIn"],
   "repositories-list": ["repositoriesForClass"],
   "repository-get-file": ["repositoryGetFile"],
+  "repository-head-info": ["repositoryHeadInfo"],
   "repository-list-commits": ["repositoryListCommits"],
   "repository-list-files": ["repositoryListFiles"],
   "repository-write-file": ["repositoryWriteFile"],

@@ -103,9 +103,18 @@ jest.mock("@refinedev/core", () => ({
   useDelete: () => ({ mutateAsync: jest.fn() }),
   useUpdate: () => ({ mutateAsync: jest.fn() })
 }));
+jest.mock("@/app/course/[course_id]/manage/assignments/[assignment_id]/groups/useAssignmentGroupTransitions", () => ({
+  useAssignmentGroupTransitions: () => ({
+    transitions: [],
+    jobs: [],
+    retryEligibility: new Map(),
+    refresh: async () => undefined
+  })
+}));
 // Answers from mockTables, applying `in` and `range`.
 jest.mock("@/utils/supabase/client", () => ({
   createClient: () => ({
+    rpc: async () => ({ data: false, error: null }),
     from: (table: string) => {
       let rows = mockTables[table] ?? [];
       const chain: Record<string, unknown> = {

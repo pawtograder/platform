@@ -125,6 +125,27 @@ export function checkForgejoWorkerConfig(env: Env = Deno.env): "off" | "ready" |
   return "ready";
 }
 
+/**
+ * Asks Forgejo whether it accepts the git worker's credentials, and whose they are. Throws when it doesn't, or when they
+ * belong to another account than the configured one. Needs only the `read:user` scope.
+ */
+export async function checkForgejoWorkerLogin(
+  signal?: AbortSignal,
+  env: Env = Deno.env,
+  request?: typeof fetch
+): Promise<"off" | "ready" | "unconfigured"> {
+  const state = checkForgejoWorkerConfig(env);
+  if (state !== "ready") return state;
+  const config = { ...forgejoWorkerConfig(env)!, signal, ...(request ? { fetch: request } : {}) };
+  const res = await forgejo(config, "GET", "/user");
+  if (!res.ok) throw await statusFailure(res, "worker login");
+  const { login } = (await res.json()) as { login?: string };
+  if (login?.toLowerCase() !== getForgejoWorkerAuth(env).username.toLowerCase()) {
+    throw new Error("Forgejo signed the git worker in as another account");
+  }
+  return "ready";
+}
+
 /** The accounts whose pushes are Pawtograder's own, never student work. */
 export function pawtograderForgejoLogins(env: Env = Deno.env): string[] {
   return [env.get("FORGEJO_ADMIN_USERNAME"), env.get("FORGEJO_WORKER_USERNAME")].filter((l): l is string => !!l);
@@ -685,15 +706,23 @@ export async function ensureRepoFromTemplate(
 
 /** The default branch's head, or null for an empty repo. */
 export async function getDefaultBranchHeadSha(config: ForgejoConfig, repository: string): Promise<string | null> {
+  return (await getDefaultBranchHead(config, repository))?.sha ?? null;
+}
+
+/** The default branch and its head commit, or null for an empty repo. A `ForgejoStatusError` when the repo can't be read. */
+export async function getDefaultBranchHead(
+  config: ForgejoConfig,
+  repository: string
+): Promise<{ branch: string; sha: string } | null> {
   const path = repoPath(repository);
   const repo = await forgejo(config, "GET", `/repos/${path}`);
-  if (!repo.ok) throw await failure(repo, "repo lookup");
+  if (!repo.ok) throw await statusFailure(repo, "repo lookup");
   const { empty, default_branch } = (await repo.json()) as { empty?: boolean; default_branch?: string };
   if (empty || !default_branch) return null;
   const branch = await forgejo(config, "GET", `/repos/${path}/branches/${encodeURIComponent(default_branch)}`);
   if (!branch.ok) throw await failure(branch, "branch lookup");
   const { commit } = (await branch.json()) as { commit?: { id?: string } };
-  return commit?.id ?? null;
+  return commit?.id ? { branch: default_branch, sha: commit.id } : null;
 }
 
 /**

@@ -785,6 +785,12 @@ verify_jwt = false
 import_map = "./functions/seed-push-direct-submission/deno.json"
 entrypoint = "./functions/seed-push-direct-submission/index.ts"
 
+[functions.repository-head-info]
+enabled = true
+verify_jwt = false
+import_map = "./functions/repository-head-info/deno.json"
+entrypoint = "./functions/repository-head-info/index.ts"
+
 [functions.gradebook-column-inserted]
 enabled = true
 verify_jwt = false

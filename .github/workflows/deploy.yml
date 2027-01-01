@@ -925,6 +925,27 @@ jobs:
           docker exec -i "supabase_db_${SUPABASE_PROJECT}" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
             < "$suite"
 
+      # Publishing group splits and merges (#1278, PR 4): who may publish, stale previews, replays, the seed jobs,
+      # archiving and the queued GitHub calls. Self-contained: creates its own rows in one transaction and rolls
+      # back. Run once on chromium-1, skipped (with a notice) on a checkout cut before the migration.
+      # publish-assignment-group-transitions-concurrency.sh is not run here: it commits its fixture.
+      - name: Run group transition SQL tests
+        if: matrix.argos_index == 1
+        run: |
+          set -euo pipefail
+          migration="$(compgen -G 'supabase/migrations/*_publish_assignment_group_transitions.sql' | head -n 1 || true)"
+          if [ -z "$migration" ]; then
+            echo "::notice::Skipping the group transition SQL tests: this checkout predates the publish_assignment_group_transitions migration."
+            exit 0
+          fi
+          suite=tests/sql/publish-assignment-group-transitions.sql
+          if [ ! -f "$suite" ]; then
+            echo "::error file=$suite::$migration is present but its SQL suite $suite is missing."
+            exit 1
+          fi
+          docker exec -i "supabase_db_${SUPABASE_PROJECT}" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
+            < "$suite"
+
       # Grading automation (#1530): the auto-assignment engine, tombstones, late-token windows, the
       # cron selector and units, manual bulk assignment, reminder digests and the registered delete
       # paths. Self-contained: creates its own rows in one transaction and rolls back, then CALLs the

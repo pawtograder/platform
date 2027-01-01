@@ -379,10 +379,15 @@ async function seed(ctx: SeedMessageContext, loaded: LoadedSeedJob, held: SeedLe
     {
       ...provider,
       confirmRecipients: () => assertRecipientsUnchanged(client, row),
-      persistPlan: async (plan) => {
+      persistPlan: async ({ expected_target_sha, ...plan }) => {
         const { data, error } = await client
           .from("repository_seed_jobs")
-          .update({ ...plan, updated_at: new Date().toISOString() })
+          .update({
+            ...plan,
+            // What the instructor approved is never replaced.
+            ...(row.expected_target_sha === null ? { expected_target_sha } : {}),
+            updated_at: new Date().toISOString()
+          })
           .eq("id", row.id)
           .is("planned_result_sha", null)
           .in("status", RUNNABLE)
@@ -487,14 +492,8 @@ async function loadSeedJob(client: Admin, row: JobRow, targetRepositoryId: numbe
     courseSlug: assignment.classes?.slug ?? null,
     input: {
       job: row as SeedJob,
-      source: { repository: source.repository, provisioningBaseSha: source.provisioning_base_sha },
-      target: {
-        repository: target.repository,
-        provisioningBaseSha: target.provisioning_base_sha,
-        provisioningHandoutSha: target.provisioning_handout_sha,
-        verifiedHandoutSha: target.verified_handout_sha,
-        syncedRepoSha: target.synced_repo_sha
-      },
+      source: withProvenance(source),
+      target: withProvenance(target),
       handoutRepository: assignment.template_repo || null,
       latestHandoutSha: assignment.latest_template_sha,
       forkMode: assignment.repo_mode === "template_with_student_forks",
@@ -502,6 +501,20 @@ async function loadSeedJob(client: Admin, row: JobRow, targetRepositoryId: numbe
     }
   };
 }
+
+const withProvenance = (repo: {
+  repository: string;
+  provisioning_base_sha: string | null;
+  provisioning_handout_sha: string | null;
+  verified_handout_sha: string | null;
+  synced_repo_sha: string | null;
+}): SeedRepoInput["source"] => ({
+  repository: repo.repository,
+  provisioningBaseSha: repo.provisioning_base_sha,
+  provisioningHandoutSha: repo.provisioning_handout_sha,
+  verifiedHandoutSha: repo.verified_handout_sha,
+  syncedRepoSha: repo.synced_repo_sha
+});
 
 /** `group-<name>` for a group's repository, otherwise the student's git login. */
 async function sourceName(

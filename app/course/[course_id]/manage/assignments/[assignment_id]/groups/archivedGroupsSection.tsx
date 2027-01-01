@@ -8,6 +8,10 @@ import { createClient } from "@/utils/supabase/client";
 import { Assignment, AssignmentGroupWithMembersAndMentor } from "@/utils/supabase/DatabaseTypes";
 import { Badge, Box, Heading, HStack, Link, Table, Text, VStack } from "@chakra-ui/react";
 import { useEffect, useMemo, useState } from "react";
+import { currentJobs, jobSource, jobTarget, SeedJobStatusBadge } from "./seedJobStatus";
+import type { OwnerNames } from "./transitionFields";
+import { groupKey } from "./transitionPlan";
+import type { GroupTransition, SeedJob } from "./useAssignmentGroupTransitions";
 
 /** How many of a group's submissions to link. The submission page's own switcher reaches the rest. */
 const MAX_SUBMISSION_LINKS = 5;
@@ -69,6 +73,13 @@ function useArchivedGroupHistory(assignmentId: number, groupIds: number[]) {
   return { history: state.history, loaded, failed: loaded && idsKey !== "" && state.history === null };
 }
 
+/** What the split or merge that archived a group turned it into. Names groups, so render it in a ReportBlock. */
+function lineageText(transition: GroupTransition, names: OwnerNames): string {
+  const targets = transition.target_group_ids.map((id) => names.nameOf(groupKey(id))).join(", ");
+  if (transition.transition_type === "split_to_individuals") return "Split into individuals";
+  return `${transition.transition_type === "split_to_groups" ? "Split into" : "Merged into"} ${targets}`;
+}
+
 /**
  * The assignment's archived groups, read-only: why and when each was archived, who was in it, and
  * its repository and submissions.
@@ -76,11 +87,18 @@ function useArchivedGroupHistory(assignmentId: number, groupIds: number[]) {
 export function ArchivedGroupsSection({
   assignment,
   course_id,
-  archivedGroups
+  archivedGroups,
+  transitions,
+  jobs,
+  names
 }: {
   assignment: Pick<Assignment, "id" | "git_provider">;
   course_id: number;
   archivedGroups: AssignmentGroupWithMembersAndMentor[];
+  /** The assignment's published splits and merges, and the repository copies they started. */
+  transitions: GroupTransition[];
+  jobs: SeedJob[];
+  names: OwnerNames;
 }) {
   const groups = useMemo(
     () =>
@@ -93,6 +111,10 @@ export function ArchivedGroupsSection({
   const { formerMembersByGroupId, loaded: membersLoaded, failed: membersFailed } = useFormerGroupMembers(groupIds);
   const { history, loaded: historyLoaded, failed: historyFailed } = useArchivedGroupHistory(assignment.id, groupIds);
   const repoHost = useRepoWebHost(assignment.git_provider);
+
+  const sourceIds = new Set(transitions.flatMap((t) => t.source_group_ids));
+  const showLineage = groups.some((g) => sourceIds.has(g.id));
+  const latestJobs = currentJobs(jobs);
 
   if (groups.length === 0) {
     return (
@@ -117,6 +139,7 @@ export function ArchivedGroupsSection({
             <Table.ColumnHeader>Group</Table.ColumnHeader>
             <Table.ColumnHeader>Archived</Table.ColumnHeader>
             <Table.ColumnHeader>Former members</Table.ColumnHeader>
+            {showLineage && <Table.ColumnHeader>Continued as</Table.ColumnHeader>}
             <Table.ColumnHeader>Repository</Table.ColumnHeader>
             <Table.ColumnHeader>Submissions</Table.ColumnHeader>
           </Table.Row>
@@ -125,6 +148,10 @@ export function ArchivedGroupsSection({
           {groups.map((group) => {
             const repositories = history?.repositories.filter((r) => r.assignment_group_id === group.id) ?? [];
             const submissions = history?.submissions.filter((s) => s.assignment_group_id === group.id) ?? [];
+            const lineage = transitions
+              .filter((t) => t.source_group_ids.includes(group.id))
+              .sort((a, b) => a.id - b.id);
+            const copies = latestJobs.filter((job) => jobSource(job) === groupKey(group.id));
             const historyPlaceholder = !historyLoaded ? "Loading…" : historyFailed ? "Couldn't load" : null;
             return (
               <Table.Row key={group.id} data-testid={`archived-group-${group.id}`}>
@@ -154,6 +181,31 @@ export function ArchivedGroupsSection({
                     </ReportBlock>
                   )}
                 </Table.Cell>
+                {showLineage && (
+                  <Table.Cell>
+                    <VStack align="flex-start" gap={1}>
+                      {lineage.map((t) => (
+                        <ReportBlock key={t.id}>
+                          <Text>{lineageText(t, names)}</Text>
+                        </ReportBlock>
+                      ))}
+                      {copies.map((job) => (
+                        <HStack key={job.id} gap={1} wrap="wrap">
+                          <ReportBlock>
+                            <Text fontSize="xs">{names.nameOf(jobTarget(job))}:</Text>
+                          </ReportBlock>
+                          <SeedJobStatusBadge
+                            job={job}
+                            names={names}
+                            submissionUrl={(id) =>
+                              `/course/${course_id}/assignments/${assignment.id}/submissions/${id}`
+                            }
+                          />
+                        </HStack>
+                      ))}
+                    </VStack>
+                  </Table.Cell>
+                )}
                 <Table.Cell>
                   {historyPlaceholder ??
                     (repositories.length === 0

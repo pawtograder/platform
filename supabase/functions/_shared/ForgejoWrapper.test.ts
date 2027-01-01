@@ -24,7 +24,9 @@ import {
   forgejoConfig,
   type ForgejoConfig,
   forgejoWorkerConfig,
+  ForgejoStatusError,
   getCommit,
+  getDefaultBranchHead,
   getForgejoWorkerAuth,
   grantTeamRepos,
   grantWrite,
@@ -214,6 +216,15 @@ Deno.test("Forgejo errors keep the status and a known reason, never the response
       "user search failed: 502 unrecognized response"
     );
   });
+});
+
+Deno.test("getDefaultBranchHead: a repository that can't be read fails with its status", async () => {
+  for (const status of [404, 502]) {
+    await withForgejo([new Response("alex.kim", { status })], async () => {
+      const err = await assertRejects(() => getDefaultBranchHead(config, "org/repo"), ForgejoStatusError);
+      assertEquals([err.status, err.message.includes("alex.kim")], [status, false]);
+    });
+  }
 });
 
 Deno.test("ensureAccountForUser: a failed search is an error, not a reason to create", async () => {

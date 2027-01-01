@@ -1,18 +1,35 @@
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { Checkbox } from "@/components/ui/checkbox";
 import { groupNameRequirementsText, isValidGroupName } from "@/lib/groupNameValidation";
 import { createClient } from "@/utils/supabase/client";
 import { Assignment, AssignmentGroupWithMembersAndMentor } from "@/utils/supabase/DatabaseTypes";
-import { Button, Dialog, Field, Flex, Input, Portal } from "@chakra-ui/react";
+import { Box, Button, Code, Dialog, Field, Flex, Input, Portal, Text } from "@chakra-ui/react";
 import { MultiValue, Select } from "chakra-react-select";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useUngroupedStudentProfiles } from "./bulkCreateGroupModal";
 import { useGroupManagement } from "./GroupManagementContext";
+import { useLiveState } from "./transitionData";
+import {
+  LookupProblem,
+  SourceCommits,
+  takenNameError,
+  unreadableOwners,
+  useCanTransitionGroups,
+  useOwnerNames,
+  useSourceSelection
+} from "./transitionFields";
+import { copyUnavailableReason, type OwnerKey, profileKey } from "./transitionPlan";
+
+const NO_OWNERS: OwnerKey[] = [];
 
 export default function CreateNewGroup({
   groups,
-  assignment
+  assignment,
+  transitionsEnabled
 }: {
   groups: AssignmentGroupWithMembersAndMentor[];
   assignment: Assignment;
+  transitionsEnabled: boolean;
 }) {
   const [newGroupName, setNewGroupName] = useState<string>("");
   const [selectedMembers, setSelectedMembers] = useState<
@@ -22,7 +39,7 @@ export default function CreateNewGroup({
     }>
   >([]);
   const ungroupedProfiles = useUngroupedStudentProfiles(groups) || [];
-  const { addGroupsToCreate } = useGroupManagement();
+  const { addGroupsToCreate, addStagedTransition, stagedTransitions } = useGroupManagement();
   const isGroupInvalid = () => {
     return (
       (assignment.min_group_size !== null && selectedMembers.length < assignment.min_group_size) ||
@@ -30,8 +47,69 @@ export default function CreateNewGroup({
     );
   };
   const supabase = createClient();
+
+  // Students who worked alone so far can bring their repositories along (#1278).
+  const [open, setOpen] = useState(false);
+  const [wantsImport, setWantsImport] = useState(true);
+  const canTransition = useCanTransitionGroups();
+  const mayImport =
+    canTransition &&
+    assignment.group_config === "both" &&
+    copyUnavailableReason(assignment.repo_mode, transitionsEnabled) === null;
+  const owners = useMemo(
+    () => (open && mayImport ? selectedMembers.map((m) => profileKey(m.value)) : NO_OWNERS),
+    [open, mayImport, selectedMembers]
+  );
+  const { live, loading, failed, reload } = useLiveState(assignment, owners, true);
+  const { sources, choose } = useSourceSelection(owners, live);
+  const names = useOwnerNames(groups);
+  const unreadable = unreadableOwners(live, owners).filter((owner) => !sources.some((s) => s.owner === owner));
+  const offersImport = owners.length > 0 && (failed || sources.length > 0 || unreadable.length > 0);
+  const importing = offersImport && wantsImport;
+  const name = newGroupName.trim();
+  const importNameError = importing
+    ? takenNameError(name, [
+        ...groups.map((g) => g.name),
+        ...stagedTransitions.flatMap((t) => t.newGroups.map((g) => g.name))
+      ])
+    : null;
+
+  const save = () => {
+    const memberIds = selectedMembers.map((member) => member.value);
+    if (importing) {
+      addStagedTransition({
+        transitionType: "move_with_import",
+        sourceGroups: [],
+        newGroups: [{ name, memberIds }],
+        targetGroup: null,
+        targetMemberIds: [],
+        targetProfileIds: [],
+        stayMemberIds: [],
+        sources,
+        seedRepos: true,
+        triggerSubmissions: false,
+        cancelIncompleteReviews: false,
+        allowReplaceSoloProfiles: [],
+        keepSoloProfiles: []
+      });
+    } else {
+      addGroupsToCreate([{ name: newGroupName, member_ids: memberIds }]);
+    }
+    reset();
+  };
+  const reset = () => {
+    setNewGroupName("");
+    setSelectedMembers([]);
+    setWantsImport(true);
+  };
   return (
-    <Dialog.Root key={"center"} placement={"center"} motionPreset="slide-in-bottom">
+    <Dialog.Root
+      key={"center"}
+      placement={"center"}
+      motionPreset="slide-in-bottom"
+      open={open}
+      onOpenChange={(e) => setOpen(e.open)}
+    >
       <Dialog.Trigger asChild>
         <Button size="sm" variant="outline">
           Create New Group
@@ -46,7 +124,12 @@ export default function CreateNewGroup({
             </Dialog.Header>
             <Dialog.Body>
               <Flex flexDir="column" gap="15px">
-                <Field.Root invalid={newGroupName.length > 0 && !isValidGroupName(newGroupName, assignment.repo_mode)}>
+                <Field.Root
+                  invalid={
+                    newGroupName.length > 0 &&
+                    (!isValidGroupName(newGroupName, assignment.repo_mode) || importNameError !== null)
+                  }
+                >
                   <Field.Label>
                     Choose a name for the group or
                     <Button
@@ -65,52 +148,60 @@ export default function CreateNewGroup({
                     </Button>
                   </Field.Label>
                   <Input name="name" value={newGroupName} onChange={(e) => setNewGroupName(e.target.value)} />
-                  <Field.ErrorText>{groupNameRequirementsText(assignment.repo_mode)}</Field.ErrorText>
+                  <Field.ErrorText>
+                    {importNameError ?? groupNameRequirementsText(assignment.repo_mode)}
+                  </Field.ErrorText>
                 </Field.Root>
                 <Field.Root invalid={isGroupInvalid()}>
                   <Field.Label>Select unassigned students to place in the group</Field.Label>
-                  <Select
-                    onChange={(e) => setSelectedMembers(e)}
-                    isMulti={true}
-                    options={ungroupedProfiles.map((p) => ({ label: p.name, value: p.id }))}
-                  />
+                  <ReportBlock>
+                    <Box w="100%">
+                      <Select
+                        onChange={(e) => setSelectedMembers(e)}
+                        isMulti={true}
+                        options={ungroupedProfiles.map((p) => ({ label: p.name, value: p.id }))}
+                      />
+                    </Box>
+                  </ReportBlock>
                   <Field.ErrorText>
                     Warning: Groups for this assignment should contain minimum {assignment.min_group_size ?? "1"} and
                     maximum {assignment.max_group_size ?? "any"} members.
                   </Field.ErrorText>
                 </Field.Root>
+                {loading && (
+                  <Text fontSize="sm" color="fg.muted">
+                    Looking up these students&apos; repositories…
+                  </Text>
+                )}
+                {offersImport && (
+                  <Checkbox checked={wantsImport} onCheckedChange={(e) => setWantsImport(e.checked === true)}>
+                    Import students&apos; individual repositories as <Code>import/&lt;username&gt;</Code> branches
+                  </Checkbox>
+                )}
+                {importing && (
+                  <>
+                    <LookupProblem failed={failed} unreadable={unreadable} names={names} onRetry={reload} />
+                    {live && <SourceCommits sources={sources} live={live} names={names} onChoose={choose} />}
+                  </>
+                )}
               </Flex>
             </Dialog.Body>
             <Dialog.Footer>
               <Flex gap="var(--chakra-spacing-3)">
                 <Dialog.ActionTrigger asChild>
-                  <Button
-                    variant="outline"
-                    colorPalette={"gray"}
-                    onClick={() => {
-                      setNewGroupName("");
-                      setSelectedMembers([]);
-                    }}
-                  >
+                  <Button variant="outline" colorPalette={"gray"} onClick={reset}>
                     Cancel
                   </Button>
                 </Dialog.ActionTrigger>
                 <Dialog.ActionTrigger asChild>
                   <Button
-                    onClick={() => {
-                      addGroupsToCreate([
-                        {
-                          name: newGroupName,
-                          member_ids: selectedMembers.map((member) => {
-                            return member.value;
-                          })
-                        }
-                      ]);
-                      setNewGroupName("");
-                      setSelectedMembers([]);
-                    }}
+                    onClick={save}
                     colorPalette={"green"}
-                    disabled={!isValidGroupName(newGroupName, assignment.repo_mode)}
+                    disabled={
+                      !isValidGroupName(newGroupName, assignment.repo_mode) ||
+                      loading ||
+                      (importing && (failed || unreadable.length > 0 || importNameError !== null))
+                    }
                   >
                     Save
                   </Button>

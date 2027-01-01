@@ -50,6 +50,9 @@ import { FaExternalLinkAlt, FaTimes } from "react-icons/fa";
 import { useList, useOne } from "@refinedev/core";
 import { formatRelative } from "date-fns";
 import { TZDate } from "@date-fns/tz";
+import { currentJobs, SeedJobList } from "../groups/seedJobStatus";
+import { useOwnerNames } from "../groups/transitionFields";
+import { type SeedJob, useAssignmentGroupTransitions } from "../groups/useAssignmentGroupTransitions";
 import { formerMembersText, RepositoryGroupCell } from "./repositoryGroupCell";
 import { SyncReportIssuesLink } from "./SyncReportIssuesLink";
 import { computeSyncStatus, type RepositoryRow, type SyncData } from "./sync-status-utils";
@@ -842,6 +845,29 @@ export default function RepositoriesPage() {
     failed: formerMembersFailed
   } = useFormerGroupMembers(archivedGroupIds);
 
+  // Copies of repositories that splits and merges started (#1278).
+  const {
+    jobs: seedJobs,
+    retryEligibility,
+    refresh: refreshSeedJobs
+  } = useAssignmentGroupTransitions(Number(course_id), Number(assignment_id));
+  const assignmentGroupsPredicate = useCallback(
+    (g: AssignmentGroupWithMembersAndMentor) => g.assignment_id === Number(assignment_id),
+    [assignment_id]
+  );
+  const assignmentGroups = useListTableControllerValues(
+    courseController.assignmentGroupsWithMembers,
+    assignmentGroupsPredicate
+  );
+  const ownerNames = useOwnerNames(assignmentGroups);
+  const seedJobsByRepository = useMemo(() => {
+    const byRepository = new Map<number | null, SeedJob[]>();
+    for (const job of currentJobs(seedJobs)) {
+      byRepository.set(job.target_repository_id, [...(byRepository.get(job.target_repository_id) ?? []), job]);
+    }
+    return byRepository;
+  }, [seedJobs]);
+
   const columns = useMemo<ColumnDef<RepositoryRow>[]>(
     () => [
       {
@@ -1043,6 +1069,20 @@ export default function RepositoriesPage() {
         }
       },
       {
+        id: "seed_status",
+        header: "Repository copy",
+        enableColumnFilter: false,
+        cell: ({ row }) => (
+          <SeedJobList
+            jobs={seedJobsByRepository.get(row.original.id) ?? []}
+            names={ownerNames}
+            submissionUrl={(id) => `/course/${course_id}/assignments/${assignment_id}/submissions/${id}`}
+            eligibility={retryEligibility}
+            onRetried={refreshSeedJobs}
+          />
+        )
+      },
+      {
         id: "actions",
         header: "Actions",
         cell: ({ row }) => {
@@ -1070,16 +1110,27 @@ export default function RepositoriesPage() {
       formerMembersLoaded,
       formerMembersFailed,
       archivedGroupById,
-      isArchivedGroupRepository
+      isArchivedGroupRepository,
+      seedJobsByRepository,
+      ownerNames,
+      retryEligibility,
+      refreshSeedJobs,
+      course_id,
+      assignment_id
     ]
   );
   const canSelectRow = useCallback(
     (row: { original: RepositoryRow }) => canSync && !isArchivedGroupRepository(row.original),
     [canSync, isArchivedGroupRepository]
   );
+  const hasSeedJobs = seedJobs.some((job) => job.target_repository_id !== null);
   const visibleColumns = useMemo(
-    () => (canSync ? columns : columns.filter((column) => column.id !== "select" && column.id !== "actions")),
-    [columns, canSync]
+    () =>
+      columns.filter((column) => {
+        if (column.id === "select" || column.id === "actions") return canSync;
+        return column.id !== "seed_status" || hasSeedJobs;
+      }),
+    [columns, canSync, hasSeedJobs]
   );
 
   const {

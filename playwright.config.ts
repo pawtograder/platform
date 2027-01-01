@@ -54,12 +54,21 @@ export const NON_BROWSER_TEST_PATTERNS = [
   "**/table-controller-refused-writes.spec.ts"
 ];
 
+/**
+ * Browser specs that change a row of `system_settings`, which every project and worker of a run shares. They are left out of
+ * `webkit`, so that one file in one project changes the setting and puts it back. Guarded by
+ * `tests/unit/playwright-webkit-ignore.test.ts`.
+ */
+export const SHARED_SETTING_TEST_PATTERNS = ["**/group-repo-transitions.spec.ts"];
+
 const DEFAULT_TEST_IGNORE = [
   "**/lti/**",
   "**/*.canvas.spec.ts",
   "**/sso/**",
   "**/*.forgejo-coder.spec.ts",
-  "**/*.vision.spec.ts"
+  "**/*.vision.spec.ts",
+  // These push to real repositories on staging. scripts/validate-group-repo-transitions-staging.sh runs them.
+  "**/staging-group-transitions/**"
 ];
 
 /**
@@ -177,7 +186,7 @@ export default defineConfig({
     {
       name: "webkit",
       // Project-level testIgnore replaces the top-level testIgnore, so include DEFAULT_TEST_IGNORE.
-      testIgnore: [...DEFAULT_TEST_IGNORE, ...NON_BROWSER_TEST_PATTERNS],
+      testIgnore: [...DEFAULT_TEST_IGNORE, ...NON_BROWSER_TEST_PATTERNS, ...SHARED_SETTING_TEST_PATTERNS],
       use: { ...devices["Desktop Safari"] }
     }
 

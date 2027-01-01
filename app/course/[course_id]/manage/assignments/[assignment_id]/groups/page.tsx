@@ -1,5 +1,6 @@
 "use client";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { Checkbox } from "@/components/ui/checkbox";
 import { toaster } from "@/components/ui/toaster";
 
 import { createClient } from "@/utils/supabase/client";
@@ -37,15 +38,40 @@ import {
 } from "@chakra-ui/react";
 import { useShow } from "@refinedev/core";
 import { useParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FaArrowRight, FaCopy, FaEdit, FaRegTimesCircle, FaDownload } from "react-icons/fa";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  FaArrowRight,
+  FaCopy,
+  FaEdit,
+  FaRegTimesCircle,
+  FaDownload,
+  FaObjectGroup,
+  FaObjectUngroup
+} from "react-icons/fa";
 import { ArchivedGroupsSection } from "./archivedGroupsSection";
 import BulkAssignGroup from "./bulkCreateGroupModal";
 import BulkModifyGroup from "./bulkModifyGroup";
 import CreateNewGroup from "./createNewGroupModal";
+import { GroupMembersCell } from "./groupMembersCell";
 import { findGroupForProfileOnAssignment } from "./groupMembershipUtils";
 import { refreshGroupsAfterWrite } from "./refreshGroupsAfterWrite";
 import { GroupCreateData, GroupManagementProvider, useGroupManagement } from "./GroupManagementContext";
+import MergeGroupsModal from "./mergeGroupsModal";
+import PublishTransitionsModal from "./publishTransitionsModal";
+import { currentJobs, jobTarget, SeedJobList } from "./seedJobStatus";
+import SplitGroupModal from "./splitGroupModal";
+import { StagedTransitionsPanel } from "./stagedTransitionsPanel";
+import { StagingConflictDialog } from "./stagingConflictDialog";
+import { useCanTransitionGroups, useGroupRepoTransitionsEnabled, useOwnerNames } from "./transitionFields";
+import {
+  destinationOf,
+  groupKey,
+  isSplit,
+  type OwnerKey,
+  profileKey,
+  type StagedGroupTransition
+} from "./transitionPlan";
+import { useAssignmentGroupTransitions } from "./useAssignmentGroupTransitions";
 import useTags from "@/hooks/useTags";
 import TagDisplay from "@/components/ui/tag";
 import * as Sentry from "@sentry/nextjs";
@@ -109,6 +135,15 @@ type CopyGroupsResult = {
   groups_preserved?: number;
 };
 
+/** Shows how the copies to a group or student are going. Null when there are none, so the column isn't shown. */
+type CopyStatus = ((owner: OwnerKey) => ReactNode) | null;
+
+/** The dialogs that stage or publish splits and merges. */
+type TransitionDialog =
+  | { kind: "split"; group: AssignmentGroupWithMembersAndMentor; editing?: StagedGroupTransition }
+  | { kind: "merge"; selected: AssignmentGroupWithMembersAndMentor[]; editing?: StagedGroupTransition }
+  | { kind: "publish" };
+
 /** A function that says whether the calling component is still mounted. */
 function useIsMounted(): () => boolean {
   const mounted = useRef(true);
@@ -125,13 +160,15 @@ function CopyGroupsFromAssignmentDialog({
   assignment,
   course_id,
   sourceAssignments,
-  pageIsOpen
+  pageIsOpen,
+  refreshTransitions
 }: {
   assignment: Assignment;
   course_id: number;
   sourceAssignments: Assignment[];
   /** Whether Manage Groups is still on screen; see refreshGroupsAfterWrite. */
   pageIsOpen: () => boolean;
+  refreshTransitions: () => Promise<unknown>;
 }) {
   const errorRole = useStaffErrorRole();
   const courseController = useCourseController();
@@ -183,7 +220,7 @@ function CopyGroupsFromAssignmentDialog({
       });
       setOpen(false);
       setSourceAssignmentId("");
-      await refreshGroupsAfterWrite(courseController, true, pageIsOpen);
+      await refreshGroupsAfterWrite(courseController, true, pageIsOpen, refreshTransitions);
     } catch (error) {
       Sentry.captureException(error);
       toaster.create({
@@ -343,10 +380,62 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
     clearMovesToFulfill,
     retainOnlyFailedMovesAndGroups,
     removeGroupToCreate,
-    removeMoveToFulfill
+    removeMoveToFulfill,
+    stagingMode,
+    withStagingMode
   } = useGroupManagement();
   const { tags } = useTags();
   const supabase = createClient();
+
+  // Splits, merges and retries of a copy are for instructors and admins, whatever capabilities others have.
+  const canTransition = useCanTransitionGroups();
+  const transitionsEnabled = useGroupRepoTransitionsEnabled(course_id);
+  const {
+    transitions,
+    jobs,
+    retryEligibility,
+    refresh: refreshTransitions
+  } = useAssignmentGroupTransitions(course_id, assignment.id);
+  const [dialog, setDialog] = useState<TransitionDialog | null>(null);
+  const closeDialog = useCallback(() => setDialog(null), []);
+  const namedGroups = useMemo(() => [...groupsData, ...archivedGroups], [groupsData, archivedGroups]);
+  const names = useOwnerNames(namedGroups);
+  const submissionUrl = (id: number) => `/course/${course_id}/assignments/${assignment.id}/submissions/${id}`;
+  const activeJobs = useMemo(() => {
+    const archivedKeys = new Set(archivedGroups.map((g) => groupKey(g.id)));
+    return currentJobs(jobs).filter((job) => !archivedKeys.has(jobTarget(job)));
+  }, [jobs, archivedGroups]);
+  const copyStatus: CopyStatus =
+    activeJobs.length === 0
+      ? null
+      : (owner) => (
+          <SeedJobList
+            jobs={activeJobs.filter((job) => jobTarget(job) === owner)}
+            names={names}
+            submissionUrl={submissionUrl}
+            eligibility={retryEligibility}
+            onRetried={refreshTransitions}
+          />
+        );
+  const refreshAfterTransitions = useCallback(
+    (saved: boolean) => refreshGroupsAfterWrite(courseController, saved, pageIsOpen, refreshTransitions),
+    [courseController, pageIsOpen, refreshTransitions]
+  );
+  const editTransition = (editing: StagedGroupTransition) => {
+    const ids = [...editing.sourceGroups.map((g) => g.id), ...(editing.targetGroup ? [editing.targetGroup.id] : [])];
+    const selected = groupsData.filter((g) => ids.includes(g.id));
+    if (selected.length < ids.length) {
+      toaster.create({
+        title: "This change can't be edited",
+        description: "One of its groups was archived or removed. Cancel the change instead.",
+        type: "error"
+      });
+    } else if (isSplit(editing)) {
+      setDialog({ kind: "split", group: selected[0], editing });
+    } else {
+      setDialog({ kind: "merge", selected, editing });
+    }
+  };
 
   /**
    * Publish all staged changes in a single RPC call.
@@ -453,7 +542,7 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
     } finally {
       // Reload even after an error: a publish that reported errors, or whose response was lost,
       // may still have changed groups.
-      await refreshGroupsAfterWrite(courseController, saved, pageIsOpen);
+      await refreshGroupsAfterWrite(courseController, saved, pageIsOpen, refreshTransitions);
       setLoading(false);
     }
   };
@@ -495,6 +584,7 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
             course_id={course_id}
             sourceAssignments={orderedSourceAssignments}
             pageIsOpen={pageIsOpen}
+            refreshTransitions={refreshTransitions}
           />
         )}
       </Flex>
@@ -520,9 +610,12 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
       )}
 
       <Flex flexDir={"column"} gap="10px">
-        {canEditGroups && groupsToCreate.length === 0 && movesToFulfill.length === 0 && (
-          <Text fontSize="sm">There are no staged changes at this time</Text>
-        )}
+        <StagedTransitionsPanel
+          names={names}
+          onEdit={editTransition}
+          onPublish={() => setDialog({ kind: "publish" })}
+        />
+        {canEditGroups && stagingMode === "idle" && <Text fontSize="sm">There are no staged changes at this time</Text>}
         {(groupsToCreate.length > 0 || movesToFulfill.length > 0) && (
           <Box m="4" borderRadius="md" border="1px solid" borderColor="border.info">
             <Heading size="md" w="100%" bg="bg.info" px="2" borderRadius="md">
@@ -549,16 +642,20 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
                       {groupsToCreate.map((group) => {
                         return (
                           <Table.Row key={group.name}>
-                            <Table.Cell>{group.name}</Table.Cell>
-                            <Table.Cell>
-                              {group.member_ids.map((member_id, key) => {
-                                return (
-                                  profiles.find((prof) => {
-                                    return prof.private_profile_id == member_id;
-                                  })?.profiles.name + (key < group.member_ids.length - 1 ? ", " : "")
-                                );
-                              })}
-                            </Table.Cell>
+                            <ReportBlock>
+                              <Table.Cell>{group.name}</Table.Cell>
+                            </ReportBlock>
+                            <ReportBlock>
+                              <Table.Cell>
+                                {group.member_ids.map((member_id, key) => {
+                                  return (
+                                    profiles.find((prof) => {
+                                      return prof.private_profile_id == member_id;
+                                    })?.profiles.name + (key < group.member_ids.length - 1 ? ", " : "")
+                                  );
+                                })}
+                              </Table.Cell>
+                            </ReportBlock>
                             <Table.Cell>{tagDisplay(group)}</Table.Cell>
                             <Table.Cell>
                               <Button
@@ -597,13 +694,15 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
                       {movesToFulfill.map((move) => {
                         return (
                           <Table.Row key={move.profile_id}>
-                            <Table.Cell>
-                              {
-                                profiles.find((prof) => {
-                                  return prof.private_profile_id == move.profile_id;
-                                })?.profiles.name
-                              }
-                            </Table.Cell>
+                            <ReportBlock>
+                              <Table.Cell>
+                                {
+                                  profiles.find((prof) => {
+                                    return prof.private_profile_id == move.profile_id;
+                                  })?.profiles.name
+                                }
+                              </Table.Cell>
+                            </ReportBlock>
                             <ReportBlock>
                               <Table.Cell>
                                 {move.old_group_id === null
@@ -681,6 +780,38 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
           </Box>
         )}
       </Flex>
+      <StagingConflictDialog
+        canPublish={canPublishGroups || canTransition}
+        onPublish={() => (stagingMode === "transition" ? setDialog({ kind: "publish" }) : void publishChanges())}
+      />
+      {dialog?.kind === "split" && (
+        <SplitGroupModal
+          group={dialog.group}
+          groups={groupsData}
+          assignment={assignment}
+          transitionsEnabled={transitionsEnabled}
+          editing={dialog.editing}
+          onClose={closeDialog}
+        />
+      )}
+      {dialog?.kind === "merge" && (
+        <MergeGroupsModal
+          selected={dialog.selected}
+          groups={groupsData}
+          assignment={assignment}
+          transitionsEnabled={transitionsEnabled}
+          editing={dialog.editing}
+          onClose={closeDialog}
+        />
+      )}
+      {dialog?.kind === "publish" && (
+        <PublishTransitionsModal
+          assignment={assignment}
+          names={names}
+          onRefresh={refreshAfterTransitions}
+          onClose={closeDialog}
+        />
+      )}
       <Tabs.Root defaultValue="active" variant="line" lazyMount width="100%">
         <Tabs.List>
           <Tabs.Trigger value="active">Active Groups</Tabs.Trigger>
@@ -715,7 +846,7 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
                 Options
               </Heading>
               <Flex gap="10px" flexDir={"row"} wrap={"wrap"}>
-                <CreateNewGroup groups={groupsData} assignment={assignment} />
+                <CreateNewGroup groups={groupsData} assignment={assignment} transitionsEnabled={transitionsEnabled} />
                 <BulkAssignGroup groups={groupsData} assignment={assignment} />
                 <BulkModifyGroup
                   groups={groupsData}
@@ -731,13 +862,41 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
             </>
           )}
           {groupViewOn ? (
-            <TableByGroups assignment={assignment} profiles={profiles} groupsData={groupsData} />
+            <TableByGroups
+              assignment={assignment}
+              profiles={profiles}
+              groupsData={groupsData}
+              copyStatus={copyStatus}
+              onSplit={
+                canTransition
+                  ? (group) => withStagingMode("transition", () => setDialog({ kind: "split", group }))
+                  : undefined
+              }
+              onMerge={
+                canTransition
+                  ? (selected) => withStagingMode("transition", () => setDialog({ kind: "merge", selected }))
+                  : undefined
+              }
+            />
           ) : (
-            <TableByStudents assignment={assignment} groupsData={groupsData} profiles={profiles} loading={loading} />
+            <TableByStudents
+              assignment={assignment}
+              groupsData={groupsData}
+              profiles={profiles}
+              loading={loading}
+              copyStatus={copyStatus}
+            />
           )}
         </Tabs.Content>
         <Tabs.Content value="archived">
-          <ArchivedGroupsSection assignment={assignment} course_id={course_id} archivedGroups={archivedGroups} />
+          <ArchivedGroupsSection
+            assignment={assignment}
+            course_id={course_id}
+            archivedGroups={archivedGroups}
+            transitions={transitions}
+            jobs={jobs}
+            names={names}
+          />
         </Tabs.Content>
       </Tabs.Root>
     </Box>
@@ -751,14 +910,29 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
 function TableByGroups({
   assignment,
   profiles,
-  groupsData
+  groupsData,
+  copyStatus,
+  onSplit,
+  onMerge
 }: {
   assignment: Assignment;
   profiles: RolesWithProfilesAndGroupMemberships[] | undefined;
   groupsData: AssignmentGroupWithMembersAndMentor[];
+  copyStatus: CopyStatus;
+  /** Left out for those who can't split or merge groups. */
+  onSplit?: (group: AssignmentGroupWithMembersAndMentor) => void;
+  onMerge?: (selected: AssignmentGroupWithMembersAndMentor[]) => void;
 }) {
   const errorRole = useStaffErrorRole();
-  const { modProfiles, movesToFulfill } = useGroupManagement();
+  const { stagedTransitions } = useGroupManagement();
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const stagedGroupIds = new Set(
+    stagedTransitions.flatMap((t) => [...t.sourceGroups.map((g) => g.id), ...(t.targetGroup ? [t.targetGroup.id] : [])])
+  );
+  // An empty group has nobody to merge, and a group can be in one staged change.
+  const isMergeable = (group: AssignmentGroupWithMembersAndMentor) =>
+    group.assignment_groups_members.length > 0 && !stagedGroupIds.has(group.id);
+  const selectedGroups = groupsData.filter((group) => selectedIds.includes(group.id) && isMergeable(group));
   const graders = useGradersAndInstructors();
   // Edit Group stages a change, so it needs publish_groups (#1010). The mentor drop-down saves
   // the group at once and needs manage_groups; without it the mentor is shown as text.
@@ -824,52 +998,22 @@ function TableByGroups({
     downloadCSV(csvContent, `assignment_groups_${new Date().toISOString().split("T")[0]}.csv`);
   };
 
-  /**
-   * Creates the list of profile names being added to an exisitng group in table preview
-   */
-  const newProfilesForGroup = (group_id: number) => {
-    const movesForThisGroup = movesToFulfill.filter((move) => {
-      return move.new_group_id == group_id;
-    });
-    const profileIdsForThisGroup = movesForThisGroup.map((move) => {
-      return move.profile_id;
-    });
-
-    const profilesForGroup = profileIdsForThisGroup.map((profile) => {
-      return profiles?.find((p) => {
-        return p.private_profile_id == profile;
-      });
-    });
-
-    return (
-      <Flex>
-        {profilesForGroup.map((profile, key) => {
-          return (
-            <Text
-              key={key}
-              fontWeight="bold"
-              border="1px solid"
-              borderColor="border.success"
-              bg="green.subtle"
-              borderRadius="md"
-              p="2"
-            >
-              {profile?.profiles.name}{" "}
-            </Text>
-          );
-        })}
-      </Flex>
-    );
-  };
-
   return (
     <Flex gap="15px" flexDir={"column"} paddingTop={"10px"}>
       <Flex justifyContent="space-between" alignItems="center">
         <Heading size="md">Groups</Heading>
-        <Button size="sm" variant="outline" onClick={exportToCSV}>
-          <Icon as={FaDownload} mr={2} />
-          Export as CSV
-        </Button>
+        <HStack>
+          {onMerge && selectedGroups.length >= 2 && (
+            <Button size="sm" variant="outline" onClick={() => onMerge(selectedGroups)}>
+              <Icon as={FaObjectGroup} />
+              Merge Selected Groups
+            </Button>
+          )}
+          <Button size="sm" variant="outline" onClick={exportToCSV}>
+            <Icon as={FaDownload} mr={2} />
+            Export as CSV
+          </Button>
+        </HStack>
       </Flex>
       <Table.Root width="100%" striped>
         <Table.Header>
@@ -877,7 +1021,8 @@ function TableByGroups({
             <Table.ColumnHeader>Group</Table.ColumnHeader>
             <Table.ColumnHeader>Members</Table.ColumnHeader>
             <Table.ColumnHeader>Mentor</Table.ColumnHeader>
-            {canEditGroups && <Table.ColumnHeader>Actions</Table.ColumnHeader>}
+            {copyStatus && <Table.ColumnHeader>Repository copy</Table.ColumnHeader>}
+            {(canEditGroups || onSplit) && <Table.ColumnHeader>Actions</Table.ColumnHeader>}
             <Table.ColumnHeader>Error</Table.ColumnHeader>
           </Table.Row>
         </Table.Header>
@@ -907,34 +1052,26 @@ function TableByGroups({
             return (
               <Table.Row key={group.id}>
                 <ReportBlock>
-                  <Table.Cell>{group.name}</Table.Cell>
+                  <Table.Cell>
+                    {onMerge ? (
+                      <Checkbox
+                        checked={selectedGroups.includes(group)}
+                        disabled={!isMergeable(group)}
+                        inputProps={{ "aria-label": `Select ${group.name} to merge` }}
+                        onCheckedChange={(e) =>
+                          setSelectedIds((ids) =>
+                            e.checked === true ? [...ids, group.id] : ids.filter((id) => id !== group.id)
+                          )
+                        }
+                      >
+                        {group.name}
+                      </Checkbox>
+                    ) : (
+                      group.name
+                    )}
+                  </Table.Cell>
                 </ReportBlock>
-                <Table.Cell>
-                  {group.assignment_groups_members.map((member, key) => {
-                    const name =
-                      profiles?.find((prof) => {
-                        return prof.private_profile_id == member.profile_id;
-                      })?.profiles.name + " ";
-                    if (modProfiles.includes(member.profile_id)) {
-                      return (
-                        <Text
-                          textDecoration="line-through"
-                          key={key}
-                          border="1px solid"
-                          borderColor="border.error"
-                          bg="red.subtle"
-                          borderRadius="md"
-                          p="2"
-                        >
-                          {name}
-                        </Text>
-                      );
-                    } else {
-                      return <Text key={key}>{name}</Text>;
-                    }
-                  })}
-                  {newProfilesForGroup(group.id)}
-                </Table.Cell>
+                <GroupMembersCell group={group} profiles={profiles} />
                 <Table.Cell>
                   {canManageGroups ? (
                     <NativeSelect.Root size="sm" disabled={updatingMentorGroupId === group.id}>
@@ -956,19 +1093,34 @@ function TableByGroups({
                     <Text>{graders.find((grader) => grader.id === group.mentor_profile_id)?.name ?? "No mentor"}</Text>
                   )}
                 </Table.Cell>
-                {canEditGroups && (
+                {copyStatus && <Table.Cell>{copyStatus(groupKey(group.id))}</Table.Cell>}
+                {(canEditGroups || onSplit) && (
                   <Table.Cell>
-                    <BulkModifyGroup
-                      groups={groupsData}
-                      assignment={assignment}
-                      profiles={profiles as RolesWithProfilesAndGroupMemberships[]}
-                      groupToModify={group}
-                      trigger={
-                        <Button variant={"surface"} size={"xs"}>
-                          <Icon as={FaEdit} /> Edit Group
+                    <HStack gap={1}>
+                      {canEditGroups && (
+                        <BulkModifyGroup
+                          groups={groupsData}
+                          assignment={assignment}
+                          profiles={profiles as RolesWithProfilesAndGroupMemberships[]}
+                          groupToModify={group}
+                          trigger={
+                            <Button variant={"surface"} size={"xs"}>
+                              <Icon as={FaEdit} /> Edit Group
+                            </Button>
+                          }
+                        />
+                      )}
+                      {onSplit && (
+                        <Button
+                          variant="surface"
+                          size="xs"
+                          disabled={group.assignment_groups_members.length === 0 || stagedGroupIds.has(group.id)}
+                          onClick={() => onSplit(group)}
+                        >
+                          <Icon as={FaObjectUngroup} /> Split Group
                         </Button>
-                      }
-                    />
+                      )}
+                    </HStack>
                   </Table.Cell>
                 )}
                 <Table.Cell>
@@ -987,6 +1139,7 @@ function TableByGroups({
           (profile) => !findGroupForProfileOnAssignment(groupsData, assignment.id, profile.private_profile_id)
         )}
         loading={false}
+        copyStatus={copyStatus}
       />
     </Flex>
   );
@@ -1000,14 +1153,16 @@ function TableByStudents({
   assignment,
   groupsData,
   profiles,
-  loading
+  loading,
+  copyStatus
 }: {
   assignment: Assignment;
   groupsData: AssignmentGroupWithMembersAndMentor[];
   profiles: RolesWithProfilesAndGroupMemberships[] | undefined;
   loading: boolean;
+  copyStatus: CopyStatus;
 }) {
-  const { modProfiles, groupsToCreate, movesToFulfill, addMovesToFulfill } = useGroupManagement();
+  const { movingProfiles, groupsToCreate, movesToFulfill, addMovesToFulfill, stagedTransitions } = useGroupManagement();
   const [groupId, setGroupId] = useState<string | undefined>(undefined);
   // Without publish_groups the Edit Group and Move Student actions are hidden (#1010).
   const canEditGroups = useCapability("publish_groups");
@@ -1071,7 +1226,7 @@ function TableByStudents({
     } else if (group) {
       return group.name;
     }
-    return "not in group";
+    return destinationOf(stagedTransitions, profile_id) ?? "not in group";
   };
   return (
     <Flex gap="15px" flexDir={"column"} paddingTop={"10px"}>
@@ -1087,6 +1242,7 @@ function TableByStudents({
           <Table.Row>
             <Table.ColumnHeader>Student</Table.ColumnHeader>
             <Table.ColumnHeader>Group</Table.ColumnHeader>
+            {copyStatus && <Table.ColumnHeader>Repository copy</Table.ColumnHeader>}
             {canEditGroups && <Table.ColumnHeader>Actions</Table.ColumnHeader>}
             <Table.ColumnHeader>Error</Table.ColumnHeader>
           </Table.Row>
@@ -1116,10 +1272,12 @@ function TableByStudents({
             }
             return (
               <Table.Row key={profile.id}>
-                <Table.Cell>{profile.profiles.name}</Table.Cell>
+                <ReportBlock>
+                  <Table.Cell>{profile.profiles.name}</Table.Cell>
+                </ReportBlock>
                 <Table.Cell>
                   <Flex alignItems={"center"} gap="3px">
-                    {!modProfiles.includes(profile.private_profile_id) ? (
+                    {!movingProfiles.includes(profile.private_profile_id) ? (
                       <>
                         <ReportBlock>
                           <Text> {group ? group.name : "no group"}</Text>
@@ -1153,6 +1311,11 @@ function TableByStudents({
                     )}
                   </Flex>
                 </Table.Cell>
+                {copyStatus && (
+                  <Table.Cell>
+                    {copyStatus(group ? groupKey(group.id) : profileKey(profile.private_profile_id))}
+                  </Table.Cell>
+                )}
                 {canEditGroups && (
                   <Table.Cell>
                     <HStack gap={1}>
@@ -1182,7 +1345,9 @@ function TableByStudents({
                             <Dialog.Backdrop />
                             <Dialog.Content>
                               <Dialog.Header>
-                                <Dialog.Title>Move student {profile.profiles.name}</Dialog.Title>
+                                <Dialog.Title>
+                                  Move student <ReportBlock>{profile.profiles.name}</ReportBlock>
+                                </Dialog.Title>
                               </Dialog.Header>
                               <Dialog.Body>
                                 <Text>

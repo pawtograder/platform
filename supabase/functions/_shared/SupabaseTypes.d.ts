@@ -15532,6 +15532,7 @@ export type Database = {
             };
             Returns: string;
           };
+      _can_transition_groups: { Args: { p_class_id: number }; Returns: boolean };
       _check_direct_review_assignment_write: {
         Args: {
           p_assignee_profile_id: string;
@@ -15632,6 +15633,10 @@ export type Database = {
         Args: { p_now: string };
         Returns: number;
       };
+      _enqueue_repo_for_new_assignment_group: {
+        Args: { p_group_id: number };
+        Returns: undefined;
+      };
       _enqueue_repository_seed_job: {
         Args: { p_seed_job_id: number };
         Returns: undefined;
@@ -15700,6 +15705,10 @@ export type Database = {
       _leave_assignment_group: {
         Args: { p_actor_user_id: string; p_membership_id: number };
         Returns: Json;
+      };
+      _limit_transition_lock_wait: {
+        Args: { p_deadline: string };
+        Returns: undefined;
       };
       _lock_assignment_groups_for_review_write: {
         Args: { p_assignment_id: number };
@@ -15843,6 +15852,18 @@ export type Database = {
         Args: { p_submission_id: number };
         Returns: boolean;
       };
+      _lock_transition_submitters: {
+        Args: {
+          p_assignment_id: number;
+          p_cancel_reviews: boolean;
+          p_deadline: string;
+          p_emptied_group_ids: number[];
+          p_group_ids: number[];
+          p_profile_ids: string[];
+          p_student_ids: string[];
+        };
+        Returns: undefined;
+      };
       _materialize_bare_check_regrade_comment: {
         Args: {
           p_author: string;
@@ -15865,12 +15886,27 @@ export type Database = {
         };
         Returns: Json;
       };
+      _normalize_group_transitions: {
+        Args: { p_transitions: Json };
+        Returns: Json;
+      };
       _prune_unstamped_push_events: {
         Args: {
           p_events: Json;
           p_keep_sha: string;
           p_remove_key?: string;
           p_upto_version: number;
+        };
+        Returns: Json;
+      };
+      _publish_group_transitions_once: {
+        Args: {
+          p_actor_profile_id: string;
+          p_actor_user_id: string;
+          p_assignment_id: number;
+          p_class_id: number;
+          p_deadline: string;
+          p_plan: Json;
         };
         Returns: Json;
       };
@@ -15907,6 +15943,7 @@ export type Database = {
         Args: { p_seed_job_id: number };
         Returns: boolean;
       };
+      _seed_import_branch: { Args: { p_source_name: string }; Returns: string };
       _seed_job_is_ingesting: {
         Args: { p_seed_job_id: number };
         Returns: boolean;
@@ -15993,6 +16030,26 @@ export type Database = {
       _sync_individual_self_review_due_dates: {
         Args: { p_assignment_id: number; p_profile_id: string };
         Returns: undefined;
+      };
+      _transition_active_submission_id: {
+        Args: {
+          p_assignment_id: number;
+          p_group_id: number;
+          p_profile_id: string;
+        };
+        Returns: number;
+      };
+      _transition_check_keys: {
+        Args: { p_keys: string[]; p_value: Json; p_what: string };
+        Returns: undefined;
+      };
+      _transition_id: {
+        Args: { p_field: string; p_value: Json };
+        Returns: number;
+      };
+      _transition_uuids: {
+        Args: { p_field: string; p_value: Json };
+        Returns: string[];
       };
       _unassigned_assign_to_student_message: {
         Args: { p_part_names: string[] };
@@ -17857,6 +17914,14 @@ export type Database = {
         Args: { p_assignment_id: number };
         Returns: Json;
       };
+      get_assignment_seed_job_retry_eligibility: {
+        Args: { p_assignment_id: number; p_class_id: number };
+        Returns: {
+          can_retry_dispatch: boolean;
+          can_retry_transfer: boolean;
+          seed_job_id: number;
+        }[];
+      };
       get_assignments_for_student_dashboard: {
         Args: { p_class_id: number; p_student_profile_id: string };
         Returns: {
@@ -18695,6 +18760,10 @@ export type Database = {
         Args: { p_grader_result_id: number };
         Returns: boolean;
       };
+      group_repo_transitions_enabled: {
+        Args: { p_class_id: number };
+        Returns: boolean;
+      };
       help_request_caller_profile: {
         Args: { p_class_id: number };
         Returns: string;
@@ -19214,6 +19283,14 @@ export type Database = {
           p_class_id: number;
           p_groups_to_create?: Json;
           p_moves_to_fulfill?: Json;
+        };
+        Returns: Json;
+      };
+      publish_assignment_group_transitions: {
+        Args: {
+          p_assignment_id: number;
+          p_class_id: number;
+          p_transitions: Json;
         };
         Returns: Json;
       };

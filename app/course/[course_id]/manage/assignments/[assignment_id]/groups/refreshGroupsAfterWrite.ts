@@ -15,15 +15,17 @@ type GroupsController = { assignmentGroupsWithMembers: { refetchAllAfterWrite():
  * Not refetchAll(): it refuses a second call within 3 s and can return a fetch that read before
  * the write committed, which left moved students in their old group (#1279). Only the groups are
  * reloaded: the page reads membership from them, not from the members embedded in
- * userRolesWithProfiles.
+ * userRolesWithProfiles. `refreshTransitions` reloads the splits, merges and repository copies along
+ * with them, on a page that shows those (#1278).
  */
 export async function refreshGroupsAfterWrite(
   courseController: GroupsController,
   saved: boolean,
-  pageIsOpen: () => boolean
+  pageIsOpen: () => boolean,
+  refreshTransitions?: () => Promise<unknown>
 ) {
   try {
-    await courseController.assignmentGroupsWithMembers.refetchAllAfterWrite();
+    await Promise.all([courseController.assignmentGroupsWithMembers.refetchAllAfterWrite(), refreshTransitions?.()]);
   } catch (error) {
     if (!pageIsOpen()) return;
     Sentry.captureException(error);

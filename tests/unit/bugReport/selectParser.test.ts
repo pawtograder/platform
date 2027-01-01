@@ -249,6 +249,26 @@ describe("classifyResponse: edge functions", () => {
     ]);
   });
 
+  it("classifies the branch, repository and commit message of a repository head", () => {
+    const head = {
+      repository_id: 1,
+      repository: "org/hw1-canary-gh",
+      git_provider: "github",
+      default_branch: "x-canary-late-work",
+      head_sha: "a".repeat(40),
+      head_commit_message: "Canary finishes",
+      metadata_warning: null,
+      error: null
+    };
+    const result = classifyResponse(`${FN}/repository-head-info`, "POST", { repositories: [head] });
+    expect(kinds(result)).toEqual([
+      ["org/hw1-canary-gh", "handle", "edge:repository-head-info $.repositories[*].repository"],
+      ["x-canary-late-work", "free_text", "edge:repository-head-info $.repositories[*].default_branch"],
+      ["Canary finishes", "free_text", "edge:repository-head-info $.repositories[*].head_commit_message"]
+    ]);
+    expect(result.unclassified).toEqual([]);
+  });
+
   it("reports an edge function no wrapper classifies", () => {
     expect(classifyResponse(`${FN}/submission-serve-artifact`, "POST", { url: "x" }).unclassified).toEqual([
       "edge:submission-serve-artifact"
