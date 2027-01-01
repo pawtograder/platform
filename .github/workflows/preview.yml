@@ -958,34 +958,15 @@ jobs:
           cache-to: |
             type=registry,ref=registry.work.ripley.cloud/pawtograder/edge-functions-buildcache:pr-${{ needs.meta.outputs.preview_id }},mode=max
             type=registry,ref=registry.work.ripley.cloud/pawtograder/edge-functions-buildcache:latest,mode=max
-
-  # The git worker (docs/operations/handout-sync-worker.md), built only when
-  # values-preview.yaml enables it. The job succeeds without building when the
-  # worker is off, so `deploy` can always need it.
-  build-handout-sync-worker:
-    needs: [meta, gate]
-    if: needs.meta.outputs.mode == 'deploy' && needs.gate.outputs.approved == 'true'
-    runs-on: pawtograder-ci
-    permissions:
-      contents: read
-      # Needed only to push the per-PR image to GHCR. Note this job builds
-      # PR-supplied code, so anything granted here is granted to that code.
-      packages: write
-    steps:
-      # Reads the PR's own overlay via GitHub API before any checkout, so this
-      # pull_request_target job runs no shell step after checking out PR code.
-      # awk because the runner has no YAML tool this job could rely on.
+      # The git worker (docs/operations/handout-sync-worker.md) shares the same
+      # Deno codebase and build prerequisites as edge-functions, so it reuses
+      # this checkout and is built only when values-preview.yaml enables it.
       - name: Check whether the preview overlay enables the worker
         id: worker
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          REF: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          enabled=$(gh api "repos/${REPO}/contents/charts/pawtograder/examples/values-preview.yaml?ref=${REF}" --jq '.content' \
-            | base64 -d \
-            | awk '/^[^ #]/{s=($1=="handoutSyncWorker:")} s && /^  enabled:/{print $2}')
+          enabled=$(awk '/^[^ #]/{s=($1=="handoutSyncWorker:")} s && /^  enabled:/{print $2}' \
+            charts/pawtograder/examples/values-preview.yaml)
           echo "handoutSyncWorker.enabled=${enabled:-<unset>}"
           if [ "$enabled" = "true" ]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
@@ -993,24 +974,8 @@ jobs:
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             echo "::notice::handoutSyncWorker is off in values-preview.yaml; skipping its image"
           fi
-      - uses: actions/checkout@v5
-        if: steps.worker.outputs.enabled == 'true'
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          # Fork code under pull_request_target is admitted by the trust gate
-          # (_trust-gate.yml: write access or a ci-approval reviewer), which every
-          # job doing this depends on. actions/checkout refuses it without this flag.
-          allow-unsafe-pr-checkout: true
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@v3
-        if: steps.worker.outputs.enabled == 'true'
-      - uses: docker/login-action@v3
-        if: steps.worker.outputs.enabled == 'true'
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      - name: Build & push handout-sync-worker
+        uses: docker/build-push-action@v6
         if: steps.worker.outputs.enabled == 'true'
         with:
           context: .
@@ -1123,8 +1088,7 @@ jobs:
       # server rejecting anything, so the fix is on this side.
       HELM_QPS: "50"
       HELM_BURST_LIMIT: "300"
-    needs:
-      [meta, gate, secrets, build-web, build-edge-functions, build-handout-sync-worker, build-migrations, build-seeder]
+    needs: [meta, gate, secrets, build-web, build-edge-functions, build-migrations, build-seeder]
     if: needs.meta.outputs.mode == 'deploy' && needs.gate.outputs.approved == 'true'
     runs-on: pawtograder-ci
     # Job-level cancellation, deliberately not workflow-level: only runs that
