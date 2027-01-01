@@ -16,7 +16,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { waitForFirstMove } from "./firstMove";
+import { isMoveNotHandled, waitForFirstMove } from "./firstMove";
 import { SafariHost } from "./safari";
 
 interface Check {
@@ -112,6 +112,41 @@ function explainGuidepupMount(): void {
   }
 }
 
+/** Send one AppleScript command to VoiceOver and return its reply or its error. */
+function askVoiceOver(command: string): string {
+  return probe("/usr/bin/osascript", [
+    "-e",
+    `with timeout of 5 seconds\ntell application "VoiceOver" to ${command}\nend timeout`
+  ]);
+}
+
+/**
+ * VoiceOver runs but refuses to move. Report what it can still do and what is
+ * in front of it, then start it the way Guidepup did before 0.37 and try again.
+ * Call this before stop(), while Guidepup's VoiceOver settings are mounted.
+ */
+async function explainRefusedMove(): Promise<void> {
+  const say = (line: string) => console.error(`   · ${line}`);
+  const describe = (label: string) => {
+    say(`${label}: VoiceOver process ${probe("pgrep", ["-lx", "VoiceOver"])}`);
+    say(`${label}: last phrase ${askVoiceOver("get content of last phrase")}`);
+    say(`${label}: text under cursor ${askVoiceOver("get text under cursor of vo cursor")}`);
+    say(`${label}: move right ${askVoiceOver("tell vo cursor to move right")}`);
+  };
+  say(`macOS ${probe("sw_vers", ["-productVersion"])}, build ${probe("sw_vers", ["-buildVersion"])}`);
+  say(`app in front: ${probe("/bin/sh", ["-c", 'lsappinfo info -only name "$(lsappinfo front)"'])}`);
+  say(
+    `system dialogs: ${probe("pgrep", ["-l", "UserNotificationCenter|universalAccessAuthWarn|CoreServicesUIAgent|SecurityAgent"])}`
+  );
+  describe("current start");
+
+  probe("pkill", ["-x", "VoiceOver"]);
+  await sleep(2_000);
+  say(`VoiceOverStarter: ${probe("/System/Library/CoreServices/VoiceOver.app/Contents/MacOS/VoiceOverStarter", [])}`);
+  await sleep(12_000);
+  describe("old start");
+}
+
 const checks: Check[] = [
   {
     name: "macOS host",
@@ -124,13 +159,15 @@ const checks: Check[] = [
     name: "Console session unlocked",
     hint: "the Mac's screen is locked or nobody is at the console — VoiceOver starts but cursor moves fail. Unlock the session and fix runbook §1 (auto-login, screen lock NEVER, pmset)",
     run: async () => {
-      // IOConsoleLocked reflects the real lock state; IOConsoleUsers shows
-      // who owns the console session.
+      // IOConsoleUsers shows who owns the console session. IOConsoleLocked alone
+      // is not enough: it read false on crocubot while the screen was locked, so
+      // also check the session's own flag, which is absent when unlocked.
       const ioreg = execFileSync("ioreg", ["-n", "Root", "-d1", "-a"], { stdio: "pipe" }).toString();
       const locked = /<key>IOConsoleLocked<\/key>\s*<true\s*\/>/.test(ioreg);
       const onConsole = /<key>kCGSSessionOnConsoleKey<\/key>\s*<true\s*\/>/.test(ioreg);
-      console.log(`   (IOConsoleLocked=${locked}, sessionOnConsole=${onConsole})`);
-      if (locked) throw new Error("console session is LOCKED");
+      const screenLocked = /<key>CGSSessionScreenIsLocked<\/key>\s*<true\s*\/>/.test(ioreg);
+      console.log(`   (IOConsoleLocked=${locked}, screenLocked=${screenLocked}, sessionOnConsole=${onConsole})`);
+      if (locked || screenLocked) throw new Error("console session is LOCKED");
       if (!onConsole) throw new Error("no user session on the console");
     }
   },
@@ -191,6 +228,9 @@ const checks: Check[] = [
         console.log(`   (cursor moved on attempt ${attempts}, ${Date.now() - startedAt}ms after start)`);
         const item = await voiceOver.itemText();
         console.log(`   (cursor on: ${JSON.stringify(item.slice(0, 80))})`);
+      } catch (error) {
+        if (isMoveNotHandled(error)) await explainRefusedMove();
+        throw error;
       } finally {
         await voiceOver.stop().catch(() => {});
       }
