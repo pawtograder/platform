@@ -28,7 +28,7 @@ import {
 } from "../agent/replay";
 import { getTask } from "../agent/tasks";
 import { VoDebugLog } from "./debug";
-import { loadPlans, type LoadedPlan } from "./plans";
+import { loadPlans, tasksWithoutSpec, type LoadedPlan } from "./plans";
 import { ARTIFACT_ROOT, writeRunArtifacts, type CalibrationEntry, type TaskReport } from "./report";
 import { SafariHost } from "./safari";
 import { VoHarness } from "./voHarness";
@@ -145,6 +145,9 @@ async function calibratePlan(
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const allPlans = loadPlans();
+  for (const id of tasksWithoutSpec(allPlans)) {
+    console.warn(`[a11y:vo] ⚠️  ${id} has no replay spec, so this run does not test it`);
+  }
   const plans = allPlans.filter((p) => p.id.includes(args.filter));
   if (args.list) {
     for (const p of allPlans) {

@@ -62,6 +62,13 @@ landmark commands need). Then, in System Settings ▸ Privacy & Security, grant:
   `Runner.Listener` binary (after §5).
 - **Automation**: allow the same processes to control **Safari**,
   **System Events**, and **VoiceOver**.
+- **Full Disk Access**: the same processes. The runner's LaunchAgent starts
+  through a shell script, so add `/bin/bash`, `Runner.Listener` and the `node`
+  binary the doctor prints (press ⌘⇧G in the file picker to type a path). Add
+  Terminal for manual runs. Guidepup links its settings into VoiceOver's folder
+  under `~/Library/Group Containers`, which macOS protects. Without this grant
+  the doctor reports `EPERM: operation not permitted, symlink`. Restart the
+  runner afterwards: `./svc.sh stop && ./svc.sh start`.
 
 Verify with `npm run a11y:vo:doctor` (from a repo checkout). ⚠️ TCC grants are
 per-binary and **reset on macOS upgrades** — see §8.
