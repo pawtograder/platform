@@ -858,6 +858,103 @@ jobs:
           docker exec -i "supabase_db_${SUPABASE_PROJECT}" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
             < "$suite"
 
+      # Assignment group archival (#1278): the repo_slug backfill and allocator, copying, leaving and
+      # moving, archived groups' frozen reviews, and assignment deletion. The suite applies the
+      # migration file again to rows shaped as they were before it, so the file is copied to where
+      # psql runs. One transaction, rolled back. Run once on chromium-1, skipped (with a notice) on a
+      # checkout cut before the migration. assignment-group-archival-concurrency.sh is not run here:
+      # it commits its fixture.
+      - name: Run assignment group archival SQL tests
+        if: matrix.argos_index == 1
+        run: |
+          set -euo pipefail
+          migration="$(compgen -G 'supabase/migrations/*_assignment_group_archival_and_lineage.sql' | head -n 1 || true)"
+          if [ -z "$migration" ]; then
+            echo "::notice::Skipping the assignment group archival SQL tests: this checkout predates the assignment_group_archival_and_lineage migration."
+            exit 0
+          fi
+          suite=tests/sql/assignment-group-archival-and-lineage.sql
+          if [ ! -f "$suite" ]; then
+            echo "::error file=$suite::$migration is present but its SQL suite $suite is missing."
+            exit 1
+          fi
+          backfill="$(compgen -G 'supabase/migrations/*_assignment_group_archival_and_lineage_backfill.sql' | head -n 1 || true)"
+          slug_idx="$(compgen -G 'supabase/migrations/*_assignment_groups_slug_indexes.sql' | head -n 1 || true)"
+          finalize="$(compgen -G 'supabase/migrations/*_assignment_groups_finalize_constraints.sql' | head -n 1 || true)"
+          combined=/tmp/assignment_group_archival_and_lineage.sql
+          if [ -n "$backfill" ] && [ -n "$slug_idx" ] && [ -n "$finalize" ]; then
+            cat "$backfill" "$slug_idx" "$finalize" > "$combined"
+          else
+            cp "$migration" "$combined"
+          fi
+          container="supabase_db_${SUPABASE_PROJECT}"
+          docker cp "$combined" "$container:/tmp/assignment_group_archival_and_lineage.sql"
+          docker exec -i "$container" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
+            -v migration=/tmp/assignment_group_archival_and_lineage.sql < "$suite"
+
+      # Repository seeding (#1278): seed jobs, git leases, the repository_seed queue, waking and
+      # cancelling jobs, and the delete paths. One transaction, rolled back. Run once on chromium-1,
+      # skipped (with a notice) on a checkout cut before the migration.
+      # repository-seeding-concurrency.sh is not run here: it commits its fixture.
+      - name: Run repository seeding SQL tests
+        if: matrix.argos_index == 1
+        run: |
+          set -euo pipefail
+          migration="$(compgen -G 'supabase/migrations/*_repository_seeding_and_git_leases.sql' | head -n 1 || true)"
+          if [ -z "$migration" ]; then
+            echo "::notice::Skipping the repository seeding SQL tests: this checkout predates the repository_seeding_and_git_leases migration."
+            exit 0
+          fi
+          suite=tests/sql/repository-seeding-and-git-leases.sql
+          if [ ! -f "$suite" ]; then
+            echo "::error file=$suite::$migration is present but its SQL suite $suite is missing."
+            exit 1
+          fi
+          docker exec -i "supabase_db_${SUPABASE_PROJECT}" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
+            < "$suite"
+
+      # Grading after a group split (#1278): seed submissions, the grading dispatch, the seed pull request,
+      # the retries and the delete paths. Self-contained: creates its own rows in one transaction and rolls
+      # back. Run once on chromium-1, skipped (with a notice) on a checkout cut before the migration.
+      # group-split-grading-concurrency.sh is not run here: it commits its fixture.
+      - name: Run group split grading SQL tests
+        if: matrix.argos_index == 1
+        run: |
+          set -euo pipefail
+          migration="$(compgen -G 'supabase/migrations/*_group_split_grading_continuity.sql' | head -n 1 || true)"
+          if [ -z "$migration" ]; then
+            echo "::notice::Skipping the group split grading SQL tests: this checkout predates the group_split_grading_continuity migration."
+            exit 0
+          fi
+          suite=tests/sql/group-split-grading-continuity.sql
+          if [ ! -f "$suite" ]; then
+            echo "::error file=$suite::$migration is present but its SQL suite $suite is missing."
+            exit 1
+          fi
+          docker exec -i "supabase_db_${SUPABASE_PROJECT}" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
+            < "$suite"
+
+      # Publishing group splits and merges (#1278, PR 4): who may publish, stale previews, replays, the seed jobs,
+      # archiving and the queued GitHub calls. Self-contained: creates its own rows in one transaction and rolls
+      # back. Run once on chromium-1, skipped (with a notice) on a checkout cut before the migration.
+      # publish-assignment-group-transitions-concurrency.sh is not run here: it commits its fixture.
+      - name: Run group transition SQL tests
+        if: matrix.argos_index == 1
+        run: |
+          set -euo pipefail
+          migration="$(compgen -G 'supabase/migrations/*_publish_assignment_group_transitions.sql' | head -n 1 || true)"
+          if [ -z "$migration" ]; then
+            echo "::notice::Skipping the group transition SQL tests: this checkout predates the publish_assignment_group_transitions migration."
+            exit 0
+          fi
+          suite=tests/sql/publish-assignment-group-transitions.sql
+          if [ ! -f "$suite" ]; then
+            echo "::error file=$suite::$migration is present but its SQL suite $suite is missing."
+            exit 1
+          fi
+          docker exec -i "supabase_db_${SUPABASE_PROJECT}" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
+            < "$suite"
+
       # Grading automation (#1530): the auto-assignment engine, tombstones, late-token windows, the
       # cron selector and units, manual bulk assignment, reminder digests and the registered delete
       # paths. Self-contained: creates its own rows in one transaction and rolls back, then CALLs the
@@ -960,6 +1057,18 @@ jobs:
             tail -n 200 $RUN_TMP/edge-functions.log || true
             exit 1
           fi
+
+      # The git worker, which reads the handout_sync and repository_seed queues. It runs as its production
+      # image, so the runner needs neither Deno nor a recent git, and this also proves the image builds from
+      # this checkout. Its GitHub App key is the throwaway one in .env.local.
+      - name: Start the git worker
+        run: |
+          set -euo pipefail
+          if [ ! -f scripts/git-worker.sh ]; then
+            echo "::notice::This checkout predates scripts/git-worker.sh; the git worker is not started."
+            exit 0
+          fi
+          ./scripts/git-worker.sh --start
 
       # e2e-build runs concurrently with this job's setup (see the comment on
       # e2e-shard). Block here until its artifact exists; fail fast if it failed.
@@ -1187,6 +1296,7 @@ jobs:
           echo '--- edge-functions.log ---'; tail -n 500 $RUN_TMP/edge-functions.log || true
           echo '--- next-server.log ---';    tail -n 500 $RUN_TMP/next-server.log || true
           echo '--- discord-mock ---';       docker logs discord-mock 2>&1 | tail -n 200 || true
+          echo '--- git worker ---';         docker logs pawtograder-git-worker 2>&1 | tail -n 200 || true
 
       - name: Stop background services
         if: always()
@@ -1200,11 +1310,13 @@ jobs:
             docker logs "$c" > "server-logs/${c}.log" 2>&1 &
           done
           docker logs discord-mock > server-logs/discord-mock.log 2>&1 &
+          docker logs pawtograder-git-worker > server-logs/git-worker.log 2>&1 &
           wait || true
           # This runner is self-hosted and /tmp persists, so a leaked container
           # would hold port 8788 and stay joined to a Supabase network that the
           # `supabase stop` below is about to delete.
           ./scripts/start-discord-mock.sh --stop || true
+          docker rm -f pawtograder-git-worker >/dev/null 2>&1 || true
           cp -f $RUN_TMP/edge-functions.log server-logs/edge-functions.log 2>/dev/null || true
           cp -f $RUN_TMP/next-server.log    server-logs/next-server.log    2>/dev/null || true
           cp -f $RUN_TMP/cpu.log            server-logs/cpu.log            2>/dev/null || true
