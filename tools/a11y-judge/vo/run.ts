@@ -200,7 +200,7 @@ async function main(): Promise<void> {
   const reports: TaskReport[] = [];
 
   // A fatal error (login, VO wedge) must still leave artifacts behind: the
-  // live debug.jsonl already has the trace; add a screenshot + fatal.txt and
+  // live debug.jsonl already has the trace; add the app in front + fatal.txt and
   // flush whatever task reports exist before exiting non-zero.
   let fatalError: unknown;
   try {
@@ -215,7 +215,7 @@ async function main(): Promise<void> {
   } catch (e) {
     fatalError = e;
     debug.fatal(e);
-    await debug.screenshot("fatal");
+    await debug.frontApp("fatal");
   } finally {
     await harness.stop();
     await safari.closeAllWindows();
@@ -333,7 +333,7 @@ async function main(): Promise<void> {
       } catch (e) {
         lastError = e instanceof Error ? e.message : String(e);
         console.log(`[a11y:vo] ❌ ${loaded.id} attempt ${attempt + 1}: ${lastError}`);
-        await debug.screenshot(`${loaded.id}-attempt${attempt + 1}-failed`);
+        await debug.frontApp(`${loaded.id}-attempt${attempt + 1}-failed`);
         if (attempt === TASK_RETRIES) {
           return {
             ...base,

@@ -39,18 +39,24 @@ export class VoDebugLog {
   }
 
   /**
-   * Best-effort full-screen screenshot into the debug dir. Needs the Screen
-   * Recording TCC grant (same one @guidepup/record uses); without it macOS
-   * still writes an image, just without window contents.
+   * Log which app is in front when something fails. A macOS dialog over Safari
+   * takes the VoiceOver cursor, and the page trace alone does not show that.
+   *
+   * Deliberately not a screenshot: this repository is public, so its artifacts
+   * are too, and a full-screen capture shows the Mac owner's desktop. It also
+   * raises a macOS permission prompt that traps the cursor in the next attempt.
    */
-  async screenshot(label: string): Promise<void> {
-    const file = path.join(this.dir, `${label.replace(/[^a-zA-Z0-9_-]+/g, "-")}-${Date.now()}.png`);
+  async frontApp(label: string): Promise<void> {
     await new Promise<void>((resolve) => {
-      execFile("screencapture", ["-x", file], { timeout: 10_000 }, (error) => {
-        if (error) this.log("screenshot failed", { label, error: error.message.split("\n")[0] });
-        else this.log("screenshot captured", { file });
-        resolve();
-      });
+      execFile(
+        "/bin/sh",
+        ["-c", 'lsappinfo info -only name "$(lsappinfo front)"'],
+        { timeout: 10_000 },
+        (error, stdout) => {
+          this.log("app in front", { label, app: error ? `unknown (${error.message.split("\n")[0]})` : stdout.trim() });
+          resolve();
+        }
+      );
     });
   }
 
