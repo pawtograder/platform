@@ -1,6 +1,6 @@
 "use client";
 import { PageContainer } from "@/components/ui/page-container";
-import { Heading, Text } from "@chakra-ui/react";
+import { Heading, Link, Text } from "@chakra-ui/react";
 import WhatIf from "./whatIf";
 
 export default function GradebookPage() {
@@ -15,7 +15,16 @@ export default function GradebookPage() {
         Gradebook
       </Heading>
       <Text fontSize="sm" color="fg.muted">
-        Grades that have been released by your instructor are shown below.
+        Grades that have been released by your instructor are shown below.{" "}
+        <Link
+          href="https://docs.pawtograder.com/students/gradebook"
+          target="_blank"
+          rel="noopener noreferrer"
+          color="fg.info"
+          textDecoration="underline"
+        >
+          How your gradebook works
+        </Link>
       </Text>
       <WhatIf />
     </PageContainer>

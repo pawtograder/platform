@@ -15,7 +15,7 @@ import {
 } from "@/lib/gitProviderOptions";
 import { createClient } from "@/utils/supabase/client";
 import { Assignment, CourseWithFeatures } from "@/utils/supabase/DatabaseTypes";
-import { Box, NativeSelect, Text } from "@chakra-ui/react";
+import { Box, Link, NativeSelect, Text } from "@chakra-ui/react";
 import { UseFormReturnType } from "@refinedev/react-hook-form";
 import { useEffect, useRef, useState } from "react";
 import { Controller } from "react-hook-form";
@@ -187,7 +187,18 @@ export default function RepositoryHostPicker({ form }: { form: UseFormReturnType
       />
       {provider === "forgejo" && (
         <Alert status="info" title="Forgejo assignments" mt={2}>
-          <Text>Options Forgejo doesn&apos;t support yet are disabled below, with the reason.</Text>
+          <Text>
+            Options Forgejo doesn&apos;t support yet are disabled below, with the reason.{" "}
+            <Link
+              href="https://docs.pawtograder.com/staff/cloud-workspaces#forgejo-assignments"
+              target="_blank"
+              rel="noopener noreferrer"
+              variant="underline"
+            >
+              Forgejo assignment documentation
+            </Link>
+            .
+          </Text>
         </Alert>
       )}
       {conflicts.length > 0 && (

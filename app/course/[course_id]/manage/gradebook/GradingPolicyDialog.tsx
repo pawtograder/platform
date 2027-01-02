@@ -35,6 +35,7 @@ import {
   Dialog,
   HStack,
   Icon,
+  Link,
   NativeSelect,
   Portal,
   Tabs,
@@ -613,7 +614,16 @@ export function GradingPolicyDialog({
                     <Text fontSize="sm" color="fg.muted">
                       The letter ladder students see on their gradebook page: tiers from best to worst, each with
                       requirements over column slugs (globs like <code>walk-*</code> work), plus bonuses, rescues, caps
-                      and retake budgets. It explains your calculated columns; it never changes a grade.
+                      and retake budgets. It explains your calculated columns; it never changes a grade.{" "}
+                      <Link
+                        href="https://docs.pawtograder.com/staff/gradebook-policies#grading-policy"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        color="fg.info"
+                        textDecoration="underline"
+                      >
+                        Read the grading policy documentation
+                      </Link>
                     </Text>
                     {storedError && (
                       <Text fontSize="sm" color="fg.error">
@@ -660,7 +670,16 @@ export function GradingPolicyDialog({
                       column scales, or customize built-in chips and add custom JSON predicates (
                       <code>column_count</code>, <code>cannot_reach</code>, <code>grade_at_most</code>,{" "}
                       <code>grade_at_least</code>, <code>modifier_state</code>). Stored in{" "}
-                      <code>grading_policy.triage_filters</code>.
+                      <code>grading_policy.triage_filters</code>.{" "}
+                      <Link
+                        href="https://docs.pawtograder.com/staff/gradebook-policies#triage-filters"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        color="fg.info"
+                        textDecoration="underline"
+                      >
+                        Triage filter documentation
+                      </Link>
                     </Text>
                     {!validPolicy ? (
                       <Text fontSize="sm" color="fg.warning">

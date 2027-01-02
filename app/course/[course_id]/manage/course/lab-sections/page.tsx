@@ -20,6 +20,7 @@ import {
   Heading,
   HStack,
   Input,
+  Link,
   NativeSelect,
   Portal,
   Spinner,
@@ -827,8 +828,23 @@ function LabSectionsTable() {
   return (
     <>
       <VStack gap={4} mt={4} align="start" width="100%">
-        <HStack justify="space-between" width="100%">
-          <Heading size="lg">Lab Sections</Heading>
+        <HStack justify="space-between" align="flex-start" width="100%">
+          <VStack align="flex-start" gap={1}>
+            <Heading size="lg">Lab Sections</Heading>
+            <Text fontSize="sm" color="fg.muted">
+              Organize recurring lab meetings, facilitators, and lab-based due dates.{" "}
+              <Link
+                href="https://docs.pawtograder.com/staff/lab-sections"
+                target="_blank"
+                rel="noopener noreferrer"
+                variant="underline"
+                color="fg.info"
+              >
+                Lab sections documentation
+              </Link>
+              .
+            </Text>
+          </VStack>
           <Button onClick={handleCreateNew} size="sm">
             <FaPlus /> Create Lab Section
           </Button>

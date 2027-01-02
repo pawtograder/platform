@@ -478,13 +478,15 @@ function RenderExprDocs() {
   return (
     <Text fontSize="sm" color="fg.muted">
       Refers to the score as variable <Code>score</Code>. Convert to letter with <Code>letter(score)</Code>, or render a{" "}
-      <Code>grading_policy()</Code> score with <Code>grading_policy_label(score)</Code>
+      <Code>grading_policy()</Code> score with <Code>grading_policy_label(score)</Code>.{" "}
       <Link
-        href="https://docs.pawtograder.com/staff/gradebook#gradebook-expression-syntax-documentation"
+        href="https://docs.pawtograder.com/staff/gradebook#render-expressions"
         target="_blank"
-        colorPalette="green"
+        rel="noopener noreferrer"
+        color="fg.info"
+        textDecoration="underline"
       >
-        Read the docs
+        Render expressions documentation
       </Link>
     </Text>
   );
@@ -494,11 +496,13 @@ function ScoreExprDocs() {
     <Text fontSize="sm" color="fg.muted">
       Reference a gradebook column or assignment with <Code>gradebook_columns(&quot;slug&quot;)</Code>, globs supported.{" "}
       <Link
-        href="https://docs.pawtograder.com/staff/gradebook#gradebook-expression-syntax-documentation"
+        href="https://docs.pawtograder.com/staff/gradebook#expression-syntax"
         target="_blank"
-        colorPalette="green"
+        rel="noopener noreferrer"
+        color="fg.info"
+        textDecoration="underline"
       >
-        Read the docs
+        Expression syntax documentation
       </Link>
     </Text>
   );
@@ -2205,7 +2209,16 @@ function ReleaseStatsModal({
                       ? "All students can see their grade."
                       : totalReleased === 0
                         ? "No students can see their grade yet."
-                        : `${totalReleased} of ${totalStudents} students can see their grade (mixed).`}
+                        : `${totalReleased} of ${totalStudents} students can see their grade (mixed).`}{" "}
+                  <Link
+                    href="https://docs.pawtograder.com/staff/gradebook#per-section-grade-release"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    color="fg.info"
+                    textDecoration="underline"
+                  >
+                    Per-section release guide
+                  </Link>
                 </Text>
                 {canManageGradebook && (
                   <HStack gap={1}>

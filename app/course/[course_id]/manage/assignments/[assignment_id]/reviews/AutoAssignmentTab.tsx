@@ -559,7 +559,17 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
               <VStack align="flex-start" gap={0}>
                 <Heading size="md">Auto-Assignment Policy</Heading>
                 <Text fontSize="sm" color="fg.muted">
-                  Automatically distribute grading reviews after each student&rsquo;s effective due date passes.
+                  Automatically distribute grading reviews after each student&rsquo;s effective due date passes.{" "}
+                  <Link
+                    href="https://docs.pawtograder.com/staff/assignments/grading-assignments#auto-assignment"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    variant="underline"
+                    color="fg.info"
+                  >
+                    Auto-assignment guide
+                  </Link>
+                  .
                 </Text>
               </VStack>
               <Badge colorPalette={enabled ? "green" : "gray"} size="md">

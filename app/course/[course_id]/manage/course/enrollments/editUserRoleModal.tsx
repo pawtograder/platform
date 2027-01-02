@@ -4,7 +4,7 @@ import { useCourseController, useUserRolesWithProfiles } from "@/hooks/useCourse
 import { useTableControllerTableValues } from "@/lib/TableController";
 import { roleDisplayName } from "@/lib/classRoles";
 import { Database } from "@/utils/supabase/SupabaseTypes";
-import { Heading, VStack, NativeSelect, HStack, Text } from "@chakra-ui/react";
+import { Heading, VStack, NativeSelect, HStack, Link, Text } from "@chakra-ui/react";
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
 import { useForm } from "react-hook-form";
@@ -108,7 +108,26 @@ export default function EditUserRoleModal({ userRoleId, currentRole, userName, o
 
       <form onSubmit={handleSubmit(onSubmit)}>
         <VStack gap={4} align="stretch">
-          <Field label="New Role" errorText={errors.role?.message?.toString()} invalid={!!errors.role} required>
+          <Field
+            label="New Role"
+            errorText={errors.role?.message?.toString()}
+            invalid={!!errors.role}
+            required
+            helperText={
+              <>
+                Custom grader capabilities are managed in Course Settings → Staff &amp; Roles.{" "}
+                <Link
+                  href="https://docs.pawtograder.com/staff/staff-roles"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  color="fg.info"
+                  textDecoration="underline"
+                >
+                  Learn about custom staff roles
+                </Link>
+              </>
+            }
+          >
             <NativeSelect.Root id="role" disabled={currentRole === "instructor"}>
               <NativeSelect.Field
                 {...register("role", {

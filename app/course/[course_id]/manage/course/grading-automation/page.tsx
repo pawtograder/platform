@@ -4,7 +4,7 @@ import { Alert } from "@/components/ui/alert";
 import { useCourse } from "@/hooks/useCourseController";
 import type { CourseGradingReminderSettingsRow, StaffMemberOption } from "@/lib/gradingAutomation";
 import { createClient } from "@/utils/supabase/client";
-import { Badge, Container, Heading, HStack, Tabs, Text, VStack } from "@chakra-ui/react";
+import { Badge, Container, Heading, HStack, Link, Tabs, Text, VStack } from "@chakra-ui/react";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import GradingProfilesTab from "./GradingProfilesTab";
@@ -136,7 +136,17 @@ export default function GradingAutomationPage() {
         <VStack align="flex-start" gap={1}>
           <Heading size="lg">Grading Automation</Heading>
           <Text fontSize="sm" color="fg.muted" maxW="3xl">
-            Manage reusable course grading profiles and course-wide before-due and overdue grading reminders.
+            Manage reusable course grading profiles and course-wide before-due and overdue grading reminders.{" "}
+            <Link
+              href="https://docs.pawtograder.com/staff/assignments/grading-assignments#grading-automation"
+              target="_blank"
+              rel="noopener noreferrer"
+              variant="underline"
+              color="fg.info"
+            >
+              Grading automation documentation
+            </Link>
+            .
           </Text>
         </VStack>
 

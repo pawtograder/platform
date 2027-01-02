@@ -1,6 +1,6 @@
 "use client";
 
-import { Box, Flex, Heading, HStack, Stack, Text, VStack } from "@chakra-ui/react";
+import { Box, Flex, Heading, HStack, Link, Stack, Text, VStack } from "@chakra-ui/react";
 import { Button } from "@/components/ui/button";
 import type { HelpQueueAssignment } from "@/utils/supabase/DatabaseTypes";
 import { useParams } from "next/navigation";
@@ -311,7 +311,16 @@ export default function HelpQueuesDashboard({
         Help Queues
       </Heading>
       <Text fontSize="sm" color="fg.muted">
-        Only active queues are listed here. Open Queue Management to view or edit inactive queues.
+        Only active queues are listed here. Open Queue Management to view or edit inactive queues.{" "}
+        <Link
+          href="https://docs.pawtograder.com/staff/office-hours/running-office-hours"
+          target="_blank"
+          rel="noopener noreferrer"
+          color="fg.info"
+          textDecoration="underline"
+        >
+          Running office hours documentation
+        </Link>
       </Text>
 
       {orderedQueues.map((queue) => {

@@ -172,7 +172,16 @@ function GeminiKeyPanel({ courseId }: { courseId: number }) {
           </Text>
           <Text fontSize="sm" color="fg.muted" mt={2}>
             Saving a key does not check it with Google and does not turn on AI grading. &ldquo;Configured&rdquo; only
-            means a key is stored.
+            means a key is stored.{" "}
+            <Link
+              href="https://docs.pawtograder.com/staff/course-settings#gemini-api-key"
+              target="_blank"
+              rel="noopener noreferrer"
+              color="fg.info"
+              textDecoration="underline"
+            >
+              Course Gemini API key documentation
+            </Link>
           </Text>
         </Box>
 
