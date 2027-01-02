@@ -28,9 +28,9 @@ on:
         required: false
         default: ""
       record:
-        description: capture per-task screen recordings (.mov artifacts)
+        description: film the Mac's WHOLE screen per task (.mov artifacts, publicly downloadable)
         type: boolean
-        default: true
+        default: false
       calibrate:
         description: calibration mode — log VSR→VoiceOver phrasing drift instead of failing on milestones
         type: boolean

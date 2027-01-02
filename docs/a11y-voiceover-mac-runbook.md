@@ -204,3 +204,9 @@ single read task before running the full suite. Promotion bar for enforcing
   pmset/auto-login/no-lock settings actually took effect.
 - Artifacts land in the workflow's `a11y-vo-pr-<id>` upload (spoken logs,
   junit, summary, `.mov` recordings); the local copy is `a11y-vo-artifacts/`.
+- **Screen capture**: this repository is public, so anyone signed in to GitHub
+  can download the artifacts. The `record` input films the whole screen. Turn it
+  on only when nothing private is visible on the Mac.
+- **Dialogs over Safari** (keychain, permission or password prompts) take the
+  VoiceOver cursor and fail the task. Close them before a run, and do not run
+  other CI jobs on the Mac at the same time.
