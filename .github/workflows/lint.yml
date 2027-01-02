@@ -406,48 +406,60 @@ jobs:
       # omitted while its two pre-existing origin/staging failures remain unresolved.
       - name: Run Jest unit tests
         run: |
-          npx jest --runInBand \
-            tests/unit/workspace-status.test.tsx \
-            tests/unit/async-worker-tuning.test.ts \
-            tests/unit/create-repo-step-timings.test.ts \
-            tests/unit/repo-not-ready-plan.test.ts \
-            tests/unit/prom-client-bundle.test.ts \
-            tests/unit/exam-answer-types.test.ts \
-            tests/unit/exam-pdf-generate.test.ts \
-            tests/unit/exam-pdf-winansi.test.ts \
-            tests/unit/exam-region-math.test.ts \
-            tests/unit/exam-split.test.ts \
-            tests/unit/exam-to-surveyjs.test.ts \
-            tests/unit/issue-1013-use-now.test.ts \
-            tests/unit/issue-1013-refresh-current-page.test.ts \
-            tests/unit/useCapability.test.tsx \
-            tests/unit/course-gemini-key.test.ts \
-            tests/unit/course-gemini-key-panel.test.tsx \
-            tests/unit/escalation-tour.test.tsx \
-            tests/unit/whats-new.test.tsx \
-            tests/unit/whats-new-registry.test.ts \
-            tests/unit/whats-new-suggest.test.ts \
-            tests/unit/useTurnAlert.test.tsx \
-            tests/unit/queue-health-alerts.test.ts \
-            tests/unit/escalation-alerts.test.tsx \
-            tests/unit/table-controller-id-only-broadcast.test.ts \
-            tests/unit/no-org-github-ui.test.tsx \
-            tests/unit/office-hours-onboarding.test.ts \
-            tests/unit/office-hours-onboarding-hook.test.tsx \
-            tests/unit/onboarding-seen.test.ts \
-            tests/unit/repo-web-url.test.ts \
-            tests/unit/gradingAutomation.test.ts \
+          set -euo pipefail
+          suites=(
+            tests/unit/workspace-status.test.tsx
+            tests/unit/async-worker-tuning.test.ts
+            tests/unit/create-repo-step-timings.test.ts
+            tests/unit/repo-not-ready-plan.test.ts
+            tests/unit/prom-client-bundle.test.ts
+            tests/unit/exam-answer-types.test.ts
+            tests/unit/exam-pdf-generate.test.ts
+            tests/unit/exam-pdf-winansi.test.ts
+            tests/unit/exam-region-math.test.ts
+            tests/unit/exam-split.test.ts
+            tests/unit/exam-to-surveyjs.test.ts
+            tests/unit/issue-1013-use-now.test.ts
+            tests/unit/issue-1013-refresh-current-page.test.ts
+            tests/unit/useCapability.test.tsx
+            tests/unit/course-gemini-key.test.ts
+            tests/unit/course-gemini-key-panel.test.tsx
+            tests/unit/escalation-tour.test.tsx
+            tests/unit/whats-new.test.tsx
+            tests/unit/whats-new-registry.test.ts
+            tests/unit/whats-new-suggest.test.ts
+            tests/unit/useTurnAlert.test.tsx
+            tests/unit/queue-health-alerts.test.ts
+            tests/unit/escalation-alerts.test.tsx
+            tests/unit/table-controller-id-only-broadcast.test.ts
+            tests/unit/no-org-github-ui.test.tsx
+            tests/unit/office-hours-onboarding.test.ts
+            tests/unit/office-hours-onboarding-hook.test.tsx
+            tests/unit/onboarding-seen.test.ts
+            tests/unit/repo-web-url.test.ts
+            tests/unit/gradingAutomation.test.ts
+            tests/unit/deadline-regrade-review.test.tsx
+            tests/unit/issue-1282-repo-source.test.ts
+            tests/unit/playwright-webkit-ignore.test.ts
+            tests/unit/self-review-thread-lock-and-default-review.test.tsx
+            tests/unit/submission-switcher-and-selector.test.tsx
+            tests/unit/bugReport
+          )
+          # Upcoming #1278/#1572 suites: guarded so this workflow can land on staging before #1572
+          # merges, and will execute automatically on #1572's pull_request_target runs.
+          for optional in \
             tests/unit/archived-assignment-groups.test.tsx \
             tests/unit/archived-group-grading-queue.test.tsx \
-            tests/unit/deadline-regrade-review.test.tsx \
             tests/unit/group-transitions-staging.test.tsx \
-            tests/unit/issue-1282-repo-source.test.ts \
             tests/unit/notification-teaser-group-member.test.tsx \
-            tests/unit/playwright-webkit-ignore.test.ts \
-            tests/unit/self-review-thread-lock-and-default-review.test.tsx \
-            tests/unit/staging-group-transitions-harness.test.ts \
-            tests/unit/submission-switcher-and-selector.test.tsx \
-            tests/unit/bugReport
+            tests/unit/staging-group-transitions-harness.test.ts; do
+            if [ -f "$optional" ]; then
+              suites+=("$optional")
+            else
+              echo "::notice::Skipping $optional: not present on this checkout."
+            fi
+          done
+          npx jest --runInBand "${suites[@]}"
 
   # Guard-rail render tests: assert templates/validations.yaml still REFUSES a
   # dangerous production values combination (e2e bypasses, plaintext/

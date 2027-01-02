@@ -71,6 +71,7 @@ import {
 import {
   gitHubSeedPullRequests,
   reconcileSeedPullRequest,
+  reconcileSeedPullRequestReopened,
   reportSeedRunFailure,
   seedPullRequestState
 } from "../_shared/seedWebhookReconcile.ts";
@@ -2819,10 +2820,10 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
 const SYNC_MERGE_LEASE_ATTEMPTS = 4;
 const SYNC_MERGE_LEASE_WAIT_MS = 2000;
 
-/** Tells a repository seed that its `import/split-job-<id>` pull request was merged or closed. */
-async function handleSeedPullRequestClosed(payload: PullRequestEvent, scope: Sentry.Scope): Promise<void> {
+/** Tells a repository seed that its `import/split-job-<id>` pull request was merged, closed, or reopened. */
+async function handleSeedPullRequestEvent(payload: PullRequestEvent, scope: Sentry.Scope): Promise<void> {
   const { pull_request: pr, repository } = payload;
-  if (payload.action !== "closed" || seedJobOfBranch(pr.head.ref) === null) return;
+  if ((payload.action !== "closed" && payload.action !== "reopened") || seedJobOfBranch(pr.head.ref) === null) return;
   scope.setTag("seed_pull_request", "true");
   scope.setTag("pr_number", pr.number.toString());
 
@@ -2841,13 +2842,16 @@ async function handleSeedPullRequestClosed(payload: PullRequestEvent, scope: Sen
   if (!repo) return;
   scope.setTag("repository_id", repo.id.toString());
 
-  const result = await reconcileSeedPullRequest(
-    adminSupabase,
-    { repositoryId: repo.id, repository: repository.full_name },
-    seedPullRequestState(pr),
-    gitHubSeedPullRequests(scope)
+  const target = { repositoryId: repo.id, repository: repository.full_name };
+  const prState = seedPullRequestState(pr);
+  const deps = gitHubSeedPullRequests(scope);
+  const result =
+    payload.action === "reopened"
+      ? await reconcileSeedPullRequestReopened(adminSupabase, target, prState, deps)
+      : await reconcileSeedPullRequest(adminSupabase, target, prState, deps);
+  console.log(
+    `[PULL_REQUEST] Seed PR ${payload.action}: ${repository.full_name} PR#${pr.number}, ${JSON.stringify(result)}`
   );
-  console.log(`[PULL_REQUEST] Seed PR closed: ${repository.full_name} PR#${pr.number}, ${JSON.stringify(result)}`);
 }
 
 // Handle pull_request events (PR-mode submissions + tracking sync PR merges)
@@ -2873,7 +2877,7 @@ eventHandler.on("pull_request", async ({ payload }: { payload: PullRequestEvent 
   // delivery is repeated.
   let seedError: unknown = null;
   try {
-    await handleSeedPullRequestClosed(payload, scope);
+    await handleSeedPullRequestEvent(payload, scope);
   } catch (error) {
     if (!(error instanceof ExpectedRetryError)) Sentry.captureException(error, scope);
     seedError = error;

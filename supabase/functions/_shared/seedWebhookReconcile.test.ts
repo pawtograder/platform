@@ -9,6 +9,7 @@ Deno.env.set("GITHUB_PRIVATE_KEY_STRING", Deno.env.get("GITHUB_PRIVATE_KEY_STRIN
 const {
   commitPullRequest,
   reconcileSeedPullRequest,
+  reconcileSeedPullRequestReopened,
   reportSeedRunFailure,
   seedPullRequestState,
   sweepSeedPullRequests
@@ -96,7 +97,9 @@ function setup(opts: Setup = {}) {
           ? (opts.listed ?? [])
           : name === "reconcile_seed_pull_request_closed"
             ? (opts.answer ?? { ok: true, status: "completed" })
-            : null;
+            : name === "reopen_seed_pull_request"
+              ? (opts.answer ?? { ok: true, status: "pr_opened" })
+              : null;
       return Promise.resolve({ data, error: null });
     }
   } as unknown as SupabaseClient<Database>;
@@ -136,7 +139,8 @@ function setup(opts: Setup = {}) {
     leaseWaitMs: 0
   };
   const reconciled = () => calls.filter((c) => c.name === "reconcile_seed_pull_request_closed").map((c) => c.args);
-  return { client, deps, events, reconciled, jobs };
+  const reopened = () => calls.filter((c) => c.name === "reopen_seed_pull_request").map((c) => c.args);
+  return { client, deps, events, reconciled, reopened, jobs };
 }
 
 Deno.test("commitPullRequest keeps the number, which tells a seed's pull request from a later one", () => {
@@ -192,7 +196,8 @@ Deno.test(
         p_error: null,
         p_lease_owner_token: "token",
         p_base_branch: "main",
-        p_keep_repository_metadata: false
+        p_keep_repository_metadata: false,
+        p_closed_without_merge: false
       }
     ]);
     assertEquals(events, [
@@ -601,4 +606,70 @@ Deno.test("github-repo-webhook records a seed's merge, and every other push that
   const ordinary = handler.indexOf("await isDirectSeedPush(");
   const order = [recorded, merge, returned, left, ordinary];
   assertEquals(recorded > 0 && order.every((at, i) => i === 0 || at > order[i - 1]), true, String(order));
+});
+
+Deno.test("Medium #4: unmerged close vs branch reset/retarget pass distinct p_closed_without_merge", async () => {
+  const unmerged = setup({ answer: { ok: true, status: "failed" } });
+  await reconcileSeedPullRequest(unmerged.client, TARGET, pull({ merged: false, mergeCommitSha: null }), unmerged.deps);
+  assertEquals(unmerged.reconciled()[0].p_merged, false);
+  assertEquals(unmerged.reconciled()[0].p_closed_without_merge, true);
+
+  const reset = setup({ lineage: [LATER], answer: { ok: true, status: "failed" } });
+  await reconcileSeedPullRequest(reset.client, TARGET, pull(), reset.deps);
+  assertEquals(reset.reconciled()[0].p_merged, false);
+  assertEquals(reset.reconciled()[0].p_closed_without_merge, false);
+
+  const retargeted = setup({ answer: { ok: true, status: "failed" } });
+  await reconcileSeedPullRequest(retargeted.client, TARGET, pull({ base: "dev" }), retargeted.deps);
+  assertEquals(retargeted.reconciled()[0].p_merged, false);
+  assertEquals(retargeted.reconciled()[0].p_closed_without_merge, false);
+});
+
+Deno.test("Medium #5: reopen webhook restores unmerged-closed job to pr_opened", async () => {
+  const { client, deps, events, reopened } = setup({
+    jobs: [{ ...openJob(12), status: "failed", pr_closed_without_merge: true }],
+    current: () => Promise.resolve(pull({ state: "open", merged: false, mergeCommitSha: null }))
+  });
+  const result = await reconcileSeedPullRequestReopened(
+    client,
+    TARGET,
+    pull({ state: "open", merged: false, mergeCommitSha: null }),
+    deps
+  );
+  assertEquals(result, { outcome: "reconciled", status: "pr_opened", alreadyReconciled: false });
+  assertEquals(reopened(), [{ p_seed_job_id: 12, p_repository_id: 2, p_pr_number: 5 }]);
+  assertEquals(events, [
+    "lease 2 seed_repo_from_source",
+    "pull cs101/hw1-new 5",
+    "reopen_seed_pull_request",
+    "release"
+  ]);
+});
+
+Deno.test("Medium #5: sweep restores a failed job whose live PR is open back to pr_opened", async () => {
+  const reopenedJob = { ...openJob(6), status: "failed", pr_closed_without_merge: true };
+  const { client, deps, reopened, reconciled } = setup({
+    jobs: [reopenedJob],
+    listed: [listing(6)],
+    current: () =>
+      Promise.resolve(
+        pull({ number: 106, headRef: "import/split-job-6", state: "open", merged: false, mergeCommitSha: null })
+      )
+  });
+  const counts = await sweepSeedPullRequests(client, {
+    ...deps,
+    getPullRequest: (_repository, number) =>
+      Promise.resolve(
+        pull({ number, headRef: "import/split-job-6", state: "open", merged: false, mergeCommitSha: null })
+      )
+  });
+  assertEquals(counts, { checked: 1, reconciled: 1, failed: 0 });
+  assertEquals(reopened(), [{ p_seed_job_id: 6, p_repository_id: 2, p_pr_number: 106 }]);
+  assertEquals(reconciled(), []);
+});
+
+Deno.test("Medium #5: github-repo-webhook handles reopened seed pull requests", () => {
+  const handler = section("async function handleSeedPullRequest", 'eventHandler.on("pull_request"');
+  assertEquals(handler.includes('"reopened"'), true, "expected reopened action handling");
+  assertEquals(handler.includes("reconcileSeedPullRequestReopened"), true, "expected reopen helper call");
 });

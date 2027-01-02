@@ -15,7 +15,7 @@ SET search_path = public, pg_temp
 AS $$
 BEGIN
   IF current_user IN ('authenticated', 'anon') THEN
-    RAISE EXCEPTION 'Only submission ingestion can change ingestion_pending, activate_on_ingestion_complete, ingestion_leased_at, ingestion_claimed_at, staff_triggered or seed_job_id'
+    RAISE EXCEPTION 'Only submission ingestion can change ingestion_pending, activate_on_ingestion_complete, ingestion_leased_at, ingestion_claimed_at, staff_triggered, seed_job_id or yielded_seed_fallback_job_id'
       USING ERRCODE = 'insufficient_privilege';
   END IF;
   RETURN NEW;
@@ -25,7 +25,7 @@ REVOKE ALL ON FUNCTION public.guard_submission_ingestion_columns() FROM PUBLIC, 
 DROP TRIGGER IF EXISTS trg_guard_submission_ingestion_columns ON public.submissions;
 CREATE TRIGGER trg_guard_submission_ingestion_columns
   BEFORE UPDATE OF ingestion_pending, activate_on_ingestion_complete, ingestion_leased_at, ingestion_claimed_at,
-    staff_triggered, seed_job_id
+    staff_triggered, seed_job_id, yielded_seed_fallback_job_id
   ON public.submissions
   FOR EACH ROW
   WHEN (
@@ -35,6 +35,7 @@ CREATE TRIGGER trg_guard_submission_ingestion_columns
     OR NEW.ingestion_claimed_at IS DISTINCT FROM OLD.ingestion_claimed_at
     OR NEW.staff_triggered IS DISTINCT FROM OLD.staff_triggered
     OR NEW.seed_job_id IS DISTINCT FROM OLD.seed_job_id
+    OR NEW.yielded_seed_fallback_job_id IS DISTINCT FROM OLD.yielded_seed_fallback_job_id
   )
   EXECUTE FUNCTION public.guard_submission_ingestion_columns();
 
@@ -425,14 +426,24 @@ BEGIN
   WHERE id = p_submission_id;
 
   -- Older submissions still being ingested must not take over later. The submission of a seed ordered later may.
+  -- Leave yielded_seed_fallback_job_id intact on newer pending student pushes (created after this seed was ordered),
+  -- because this activation may itself be the fallback for a stalled newer push; clear it on pushes older than this seed.
   UPDATE public.submissions s
-  SET activate_on_ingestion_complete = false
+  SET activate_on_ingestion_complete = false,
+      yielded_seed_fallback_job_id = CASE
+        WHEN s.created_at <= (
+          SELECT coalesce(j.seed_ordered_at, j.created_at)
+          FROM public.repository_seed_jobs j
+          WHERE j.id = p_seed_job_id
+        ) THEN NULL
+        ELSE s.yielded_seed_fallback_job_id
+      END
   WHERE s.assignment_id = v_sub.assignment_id
     AND ((v_sub.assignment_group_id IS NOT NULL AND s.assignment_group_id = v_sub.assignment_group_id)
          OR (v_sub.assignment_group_id IS NULL AND s.assignment_group_id IS NULL AND s.profile_id = v_sub.profile_id))
     AND s.id <> p_submission_id
     AND NOT s.is_staged
-    AND s.activate_on_ingestion_complete
+    AND (s.activate_on_ingestion_complete OR s.yielded_seed_fallback_job_id IS NOT NULL)
     AND (s.seed_job_id IS NULL OR NOT public._seed_job_ordered_after(s.seed_job_id, p_seed_job_id));
 
   -- Nor may a push-direct promotion that is already on its way: see promote_push_direct_submission. The student columns
@@ -1067,13 +1078,15 @@ BEGIN
         AND NOT is_staged;
     END IF;
 
-    -- A manual choice wins over a deferred activation still in flight: a sibling that is still
-    -- ingesting must not take over when its files land. Never a staged preview (see above).
+    -- A manual choice wins over a deferred activation still in flight (including a stalled push
+    -- carrying a yielded_seed_fallback_job_id marker): a sibling still ingesting must not take over
+    -- when its files land. Never a staged preview (see above).
     UPDATE public.submissions s
-    SET activate_on_ingestion_complete = false
+    SET activate_on_ingestion_complete = false,
+        yielded_seed_fallback_job_id = NULL
     WHERE s.assignment_id = submission_record.assignment_id
       AND s.id != _submission_id
-      AND s.activate_on_ingestion_complete
+      AND (s.activate_on_ingestion_complete OR s.yielded_seed_fallback_job_id IS NOT NULL)
       AND NOT s.is_staged
       AND (
         (submission_record.assignment_group_id IS NOT NULL AND s.assignment_group_id = submission_record.assignment_group_id)
@@ -1083,7 +1096,8 @@ BEGIN
     -- Set this submission as active
     UPDATE submissions
     SET is_active = true,
-        activate_on_ingestion_complete = false
+        activate_on_ingestion_complete = false,
+        yielded_seed_fallback_job_id = NULL
     WHERE id = _submission_id;
 
     -- version stays: it only orders push-direct promotions, and the rows changed above already tell those.
@@ -1411,12 +1425,14 @@ BEGIN
       AND is_active;
   END IF;
 
-  -- An instructor-approved regrade wins over any deferred activation still in flight (including a delayed seed).
+  -- An instructor-approved regrade wins over any deferred activation still in flight (including a delayed seed
+  -- or a stalled push carrying a yielded_seed_fallback_job_id marker).
   UPDATE public.submissions s
-  SET activate_on_ingestion_complete = false
+  SET activate_on_ingestion_complete = false,
+      yielded_seed_fallback_job_id = NULL
   WHERE s.assignment_id = v_cand.assignment_id
     AND s.id <> v_staged_id
-    AND s.activate_on_ingestion_complete
+    AND (s.activate_on_ingestion_complete OR s.yielded_seed_fallback_job_id IS NOT NULL)
     AND NOT s.is_staged
     AND (
       (v_cand.assignment_group_id IS NOT NULL AND s.assignment_group_id = v_cand.assignment_group_id)
@@ -1431,7 +1447,8 @@ BEGIN
   RETURNING next_ordinal - 1 INTO v_ordinal;
 
   UPDATE public.submissions
-  SET is_active = true, is_staged = false, activate_on_ingestion_complete = false, ordinal = v_ordinal
+  SET is_active = true, is_staged = false, activate_on_ingestion_complete = false,
+      yielded_seed_fallback_job_id = NULL, ordinal = v_ordinal
   WHERE id = v_staged_id;
 
   -- Record the instructor's choice just like submission_set_active so an earlier-ordered seed cannot replace it.
@@ -2886,6 +2903,295 @@ GRANT EXECUTE ON FUNCTION public.record_missing_required_files_rejection(bigint,
 -- p_lease_owner_token: the caller's lease on the repository. Completing the job writes the repository's sync
 -- metadata, so it needs that lease to be live, or without a token that nobody has one. Otherwise nothing changes, and
 -- the reason is lease_not_held: the caller tries again.
+-- complete_submission_ingestion_lease: from 20261231130200_assignment_group_archival_and_lineage.sql.
+-- Also lets a newer pending push whose lease temporarily expired (causing seed_repair_sweep to activate
+-- an earlier yielded seed as fallback and record yielded_seed_fallback_job_id) replace that fallback seed
+-- once ingestion succeeds, while still respecting any newer push, newer seed, or later manual choice.
+CREATE OR REPLACE FUNCTION public.complete_submission_ingestion_lease(
+  p_submission_id bigint,
+  p_lease_token uuid,
+  p_activate_if_latest boolean DEFAULT true
+)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'public', 'pg_temp'
+AS $$
+DECLARE
+  v_sub record;
+  v_token uuid;
+  v_submitter text;
+  v_counter_group_id bigint;
+  v_counter_profile_id uuid;
+  v_may_activate boolean := false;
+  v_pr_link_confirmed boolean := true;
+  v_in_group boolean := false;
+  v_newer_active_exists boolean := false;
+  v_activated boolean := false;
+  r record;
+BEGIN
+  -- Unlocked read for the submitter key, so the advisory and counter locks are taken before the
+  -- row lock (see the lock order in the header).
+  SELECT s.assignment_id, s.profile_id, s.assignment_group_id, s.is_not_graded, s.is_staged,
+         s.staff_triggered
+  INTO v_sub
+  FROM public.submissions s
+  WHERE s.id = p_submission_id;
+
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+
+  -- An archived group keeps the active submission it had. The ingestion still completes and its lease goes.
+  -- The group is locked before the promote lock and the counter, as in submission_set_active.
+  v_may_activate := NOT public._lock_submission_group_is_archived_internal(p_submission_id)
+    AND COALESCE(p_activate_if_latest, false)
+    AND NOT COALESCE(v_sub.is_not_graded, false)
+    AND NOT COALESCE(v_sub.is_staged, false)
+    AND (v_sub.assignment_group_id IS NOT NULL OR v_sub.profile_id IS NOT NULL);
+
+  IF v_may_activate THEN
+    v_submitter := coalesce('g' || v_sub.assignment_group_id::text, 'p' || v_sub.profile_id::text);
+    PERFORM pg_advisory_xact_lock(
+      hashtextextended('promote_push_direct_submission:' || v_sub.assignment_id::text || ':' || v_submitter, 0)
+    );
+
+    IF v_sub.assignment_group_id IS NOT NULL THEN
+      v_counter_group_id := v_sub.assignment_group_id;
+      v_counter_profile_id := '00000000-0000-0000-0000-000000000000'::uuid;
+    ELSE
+      v_counter_group_id := 0;
+      v_counter_profile_id := v_sub.profile_id;
+    END IF;
+
+    INSERT INTO public.submission_ordinal_counters
+      (assignment_id, assignment_group_id, profile_id, next_ordinal, updated_at)
+    VALUES (v_sub.assignment_id, v_counter_group_id, v_counter_profile_id, 1, now())
+    ON CONFLICT (assignment_id, assignment_group_id, profile_id) DO NOTHING;
+
+    PERFORM 1
+    FROM public.submission_ordinal_counters
+    WHERE assignment_id = v_sub.assignment_id
+      AND assignment_group_id = v_counter_group_id
+      AND profile_id = v_counter_profile_id
+    FOR UPDATE;
+
+    -- An early finalization in force keeps the submission the student finalized: a run or PR
+    -- version created before it completes here but does not take over. finalize_submission_early
+    -- writes the finalization under this promote lock and counter.
+    IF NOT COALESCE(v_sub.staff_triggered, false)
+       AND public._active_early_finalization_at(
+             v_sub.assignment_id,
+             CASE WHEN v_sub.assignment_group_id IS NULL THEN v_sub.profile_id END,
+             v_sub.assignment_group_id
+           ) IS NOT NULL THEN
+      v_may_activate := false;
+    END IF;
+  END IF;
+
+  SELECT s.id, s.assignment_id, s.profile_id, s.assignment_group_id, s.is_active, s.is_not_graded,
+         s.is_staged, s.ordinal, s.activate_on_ingestion_complete, s.yielded_seed_fallback_job_id,
+         s.created_at, s.submitted_via, s.repository, s.pr_number
+  INTO v_sub
+  FROM public.submissions s
+  WHERE s.id = p_submission_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+
+  SELECT l.lease_token
+  INTO v_token
+  FROM public.submission_ingestion_leases l
+  WHERE l.submission_id = p_submission_id
+  FOR UPDATE;
+
+  IF NOT FOUND OR v_token IS DISTINCT FROM p_lease_token THEN
+    RETURN false;
+  END IF;
+
+  DELETE FROM public.submission_ingestion_leases
+  WHERE submission_id = p_submission_id;
+
+  IF v_may_activate
+     AND (
+       COALESCE(v_sub.activate_on_ingestion_complete, false)
+       OR (
+         v_sub.yielded_seed_fallback_job_id IS NOT NULL
+         AND NOT EXISTS (
+           SELECT 1
+           FROM public.push_direct_promotion_versions pv
+           WHERE pv.assignment_id = v_sub.assignment_id
+             AND pv.submitter = v_submitter
+             AND pv.student_promoted_at > v_sub.created_at
+         )
+       )
+     )
+     AND NOT COALESCE(v_sub.is_active, false)
+     AND NOT COALESCE(v_sub.is_not_graded, false)
+     AND NOT COALESCE(v_sub.is_staged, false) THEN
+
+    IF v_sub.submitted_via = 'pr' THEN
+      SELECT EXISTS (
+        SELECT 1
+        FROM public.submission_pr_links l
+        WHERE l.assignment_id = v_sub.assignment_id
+          AND l.pr_repo = v_sub.repository
+          AND l.pr_number = v_sub.pr_number
+          AND l.confirmed = true
+          AND (
+            (v_sub.assignment_group_id IS NOT NULL AND l.assignment_group_id = v_sub.assignment_group_id)
+            OR (v_sub.assignment_group_id IS NULL AND l.profile_id = v_sub.profile_id AND l.assignment_group_id IS NULL)
+          )
+      ) INTO v_pr_link_confirmed;
+    END IF;
+
+    IF v_sub.assignment_group_id IS NULL THEN
+      SELECT EXISTS (
+        SELECT 1
+        FROM public.assignment_groups_members agm
+        WHERE agm.assignment_id = v_sub.assignment_id
+          AND agm.profile_id = v_sub.profile_id
+      ) INTO v_in_group;
+    END IF;
+
+    IF v_pr_link_confirmed AND NOT v_in_group THEN
+      -- A newer row that is itself still pending with a deferred activation does not block: it
+      -- activates on its own if it completes, and this one should be active until then.
+      -- A fallback seed submission ordered strictly before this push was created also does not block
+      -- this push when it recovers via yielded_seed_fallback_job_id.
+      SELECT EXISTS (
+        SELECT 1
+        FROM public.submissions s
+        WHERE s.assignment_id = v_sub.assignment_id
+          AND (
+            (v_sub.assignment_group_id IS NOT NULL AND s.assignment_group_id = v_sub.assignment_group_id)
+            OR (v_sub.assignment_group_id IS NULL AND s.assignment_group_id IS NULL AND s.profile_id = v_sub.profile_id)
+          )
+          AND s.is_active = true
+          AND s.id <> p_submission_id
+          AND (
+            COALESCE(s.ingestion_pending, false) = false
+            OR COALESCE(s.activate_on_ingestion_complete, false) = false
+          )
+          AND (
+            v_sub.submitted_via IS DISTINCT FROM 'pr'
+            OR (s.repository = v_sub.repository AND s.pr_number = v_sub.pr_number)
+          )
+          AND (
+            COALESCE(s.ordinal, 0) > COALESCE(v_sub.ordinal, 0)
+            OR (COALESCE(s.ordinal, 0) = COALESCE(v_sub.ordinal, 0) AND s.id > p_submission_id)
+          )
+          AND NOT (
+            v_sub.yielded_seed_fallback_job_id IS NOT NULL
+            AND s.seed_job_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1
+              FROM public.repository_seed_jobs j
+              WHERE j.id = s.seed_job_id
+                AND coalesce(j.seed_ordered_at, j.created_at) < v_sub.created_at
+            )
+          )
+      ) INTO v_newer_active_exists;
+
+      IF NOT v_newer_active_exists THEN
+        UPDATE public.submissions s
+        SET is_active = false
+        WHERE s.assignment_id = v_sub.assignment_id
+          AND (
+            (v_sub.assignment_group_id IS NOT NULL AND s.assignment_group_id = v_sub.assignment_group_id)
+            OR (v_sub.assignment_group_id IS NULL AND s.assignment_group_id IS NULL AND s.profile_id = v_sub.profile_id)
+          )
+          AND s.is_active = true
+          AND s.id <> p_submission_id;
+
+        IF v_sub.assignment_group_id IS NOT NULL THEN
+          -- Same demotion of members' individual rows as submissions_insert_hook_optimized.
+          FOR r IN (
+            WITH demoted AS (
+              UPDATE public.submissions s
+              SET is_active = false
+              FROM public.assignment_groups_members agm
+              WHERE agm.assignment_id = v_sub.assignment_id
+                AND agm.assignment_group_id = v_sub.assignment_group_id
+                AND s.assignment_id = v_sub.assignment_id
+                AND s.profile_id = agm.profile_id
+                AND s.assignment_group_id IS NULL
+                AND s.is_active = true
+              RETURNING s.profile_id
+            )
+            SELECT DISTINCT gcs.class_id, gcs.gradebook_id, gcs.student_id, gcs.is_private
+            FROM demoted d
+            JOIN public.gradebook_column_students gcs ON gcs.student_id = d.profile_id
+            JOIN public.gradebook_columns gc
+              ON gc.id = gcs.gradebook_column_id
+             AND gc.dependencies->'assignments' @> to_jsonb(ARRAY[v_sub.assignment_id]::bigint[])
+          ) LOOP
+            PERFORM public.enqueue_gradebook_row_recalculation(
+              r.class_id, r.gradebook_id, r.student_id, r.is_private, 'group_submission_demote_individual', NULL
+            );
+          END LOOP;
+        END IF;
+
+        v_activated := true;
+      END IF;
+    END IF;
+  END IF;
+
+  UPDATE public.submissions
+  SET ingestion_pending = false,
+      ingestion_leased_at = NULL,
+      activate_on_ingestion_complete = false,
+      yielded_seed_fallback_job_id = NULL,
+      is_active = CASE WHEN v_activated THEN true ELSE is_active END
+  WHERE id = p_submission_id;
+
+  -- Once this row is (or stays) the active one, older rows of the same submitter (and, for a PR
+  -- row, rows of other PRs) must not activate later and override it.
+  IF v_may_activate AND (v_activated OR COALESCE(v_sub.is_active, false)) AND v_pr_link_confirmed THEN
+    UPDATE public.submissions s
+    SET activate_on_ingestion_complete = false,
+        yielded_seed_fallback_job_id = NULL
+    WHERE s.assignment_id = v_sub.assignment_id
+      AND (
+        (v_sub.assignment_group_id IS NOT NULL AND s.assignment_group_id = v_sub.assignment_group_id)
+        OR (v_sub.assignment_group_id IS NULL AND s.assignment_group_id IS NULL AND s.profile_id = v_sub.profile_id)
+      )
+      AND s.id <> p_submission_id
+      AND (s.activate_on_ingestion_complete = true OR s.yielded_seed_fallback_job_id IS NOT NULL)
+      AND (
+        COALESCE(s.ordinal, 0) < COALESCE(v_sub.ordinal, 0)
+        OR (COALESCE(s.ordinal, 0) = COALESCE(v_sub.ordinal, 0) AND s.id < p_submission_id)
+        OR (
+          v_sub.submitted_via = 'pr'
+          AND (s.repository IS DISTINCT FROM v_sub.repository OR s.pr_number IS DISTINCT FROM v_sub.pr_number)
+        )
+      );
+  END IF;
+
+  -- A submission that just became gradable may be due for auto-assignment now, even when the
+  -- policy's next_check_at was deferred. Skip a policy row the engine is updating right now
+  -- rather than wait on it; that run re-reads the submissions anyway.
+  IF v_activated OR COALESCE(v_sub.is_active, false) THEN
+    UPDATE public.assignment_grading_policies gp
+    SET next_check_at = NULL
+    WHERE gp.assignment_id IN (
+      SELECT p.assignment_id
+      FROM public.assignment_grading_policies p
+      WHERE p.assignment_id = v_sub.assignment_id
+        AND p.enabled = true
+        AND p.next_check_at IS NOT NULL
+      FOR UPDATE SKIP LOCKED
+    );
+  END IF;
+
+  RETURN true;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.complete_submission_ingestion_lease(bigint, uuid, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.complete_submission_ingestion_lease(bigint, uuid, boolean) TO service_role;
+
 CREATE FUNCTION public.reconcile_seed_pull_request_closed(
   p_seed_job_id bigint,
   p_repository_id bigint,
@@ -2896,7 +3202,8 @@ CREATE FUNCTION public.reconcile_seed_pull_request_closed(
   p_error text DEFAULT NULL,
   p_lease_owner_token uuid DEFAULT NULL,
   p_base_branch text DEFAULT NULL,
-  p_keep_repository_metadata boolean DEFAULT false
+  p_keep_repository_metadata boolean DEFAULT false,
+  p_closed_without_merge boolean DEFAULT NULL
 ) RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -2933,6 +3240,17 @@ BEGIN
     ) THEN
       RETURN jsonb_build_object('ok', true, 'already_reconciled', true, 'status', v_job.status, 'reason', 'superseded_by_newer_seed');
     END IF;
+  ELSIF v_job.status = 'failed' AND v_job.pr_closed_without_merge AND NOT coalesce(p_merged, false)
+        AND p_closed_without_merge IS FALSE THEN
+    -- Reopened after an unmerged close (with missed reopen webhook), then merged off-branch or reset off
+    -- the default branch: clear pr_closed_without_merge so the sweep stops retrying and a later commit
+    -- return cannot auto-complete this seed.
+    UPDATE public.repository_seed_jobs
+    SET pr_closed_without_merge = false,
+        error = coalesce(p_error, error),
+        updated_at = now()
+    WHERE id = p_seed_job_id;
+    RETURN jsonb_build_object('ok', true, 'status', 'failed');
   ELSIF v_job.status IN ('skipped_unchanged', 'pr_merged_modified', 'failed', 'cancelled') THEN
     RETURN jsonb_build_object('ok', true, 'already_reconciled', true, 'status', v_job.status);
   ELSIF v_job.status <> 'pr_opened' THEN
@@ -2945,8 +3263,10 @@ BEGIN
 
   IF NOT coalesce(p_merged, false) THEN
     UPDATE public.repository_seed_jobs
-    SET status = 'failed', pr_closed_without_merge = true,
-        error = coalesce(p_error, 'Seed PR closed without merging'), completed_at = now(), updated_at = now()
+    SET status = 'failed',
+        pr_closed_without_merge = coalesce(p_closed_without_merge, true),
+        error = coalesce(p_error, 'Seed PR closed without merging'),
+        completed_at = now(), updated_at = now()
     WHERE id = p_seed_job_id;
     RETURN jsonb_build_object('ok', true, 'status', 'failed');
   END IF;
@@ -3182,8 +3502,74 @@ $$;
 REVOKE ALL ON FUNCTION public.claim_seed_merge_push(bigint, text, timestamptz) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.claim_seed_merge_push(bigint, text, timestamptz) TO service_role;
 
+-- Restores an unmerged-closed seed pull request back to active 'pr_opened' tracking when reopened
+-- (by webhook or reconciliation sweep), provided no newer seed has superseded it and no other seed
+-- is currently active for the target.
+CREATE FUNCTION public.reopen_seed_pull_request(
+  p_seed_job_id bigint,
+  p_repository_id bigint,
+  p_pr_number integer
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_job public.repository_seed_jobs%ROWTYPE;
+BEGIN
+  v_job := public._lock_seed_job_for_dispatch(p_seed_job_id, true);
+  IF v_job.id IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'job_not_found');
+  ELSIF v_job.target_repository_id IS DISTINCT FROM p_repository_id OR v_job.pr_number IS DISTINCT FROM p_pr_number THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'pull_request_mismatch', 'status', v_job.status);
+  ELSIF v_job.status = 'pr_opened' THEN
+    RETURN jsonb_build_object('ok', true, 'already_open', true, 'status', 'pr_opened');
+  ELSIF NOT (v_job.status = 'failed' AND v_job.pr_closed_without_merge) THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'not_reopenable', 'status', v_job.status);
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM public.repository_seed_jobs o
+    WHERE o.assignment_id = v_job.assignment_id
+      AND o.id <> v_job.id
+      AND o.mode = v_job.mode
+      AND (o.target_group_id = v_job.target_group_id
+           OR (o.target_group_id IS NULL AND v_job.target_group_id IS NULL AND o.target_profile_id = v_job.target_profile_id))
+      AND o.status <> 'cancelled'
+      AND public._seed_job_ordered_after(o.id, v_job.id)
+  ) THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'superseded_by_newer_seed', 'status', v_job.status);
+  END IF;
+
+  IF NOT public._seed_job_recipients_current(p_seed_job_id) THEN
+    UPDATE public.repository_seed_jobs
+    SET status = 'cancelled', pr_closed_without_merge = false,
+        error = 'Target membership changed before seed PR reopened', completed_at = now(), updated_at = now()
+    WHERE id = p_seed_job_id;
+    RETURN jsonb_build_object('ok', false, 'reason', 'recipients_changed', 'status', 'cancelled');
+  END IF;
+
+  BEGIN
+    UPDATE public.repository_seed_jobs
+    SET status = 'pr_opened',
+        pr_closed_without_merge = false,
+        error = NULL,
+        completed_at = NULL,
+        updated_at = now()
+    WHERE id = p_seed_job_id;
+  EXCEPTION WHEN unique_violation THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'another_seed_active', 'status', v_job.status);
+  END;
+
+  RETURN jsonb_build_object('ok', true, 'status', 'pr_opened');
+END;
+$$;
+
 -- Seeds that wait for their pull request, for a sweep that catches missed webhooks: those not updated for
--- p_min_age_minutes, longest first. The sweep sets updated_at on each job it checks, or the same ones come back.
+-- p_min_age_minutes, oldest updated_at first within each bucket. Reserves a bounded share of each page
+-- (20%, at least 1 slot when p_limit >= 2) for unmerged-closed fallback rows so perpetually open PRs
+-- cannot starve them, while prioritizing active pr_opened rows ahead of failed rows and filling unused
+-- slots from the other bucket. The sweep sets updated_at on each job it checks.
 CREATE OR REPLACE FUNCTION public.list_open_seed_pull_requests_for_reconciliation(
   p_min_age_minutes integer DEFAULT 5, p_limit integer DEFAULT 50
 ) RETURNS TABLE (
@@ -3202,32 +3588,54 @@ STABLE
 SECURITY DEFINER
 SET search_path = ''
 AS $$
-  SELECT j.id, j.class_id, j.assignment_id, j.target_repository_id, r.repository, j.target_default_branch, j.pr_number,
-         j.planned_tree_sha, j.updated_at
-  FROM public.repository_seed_jobs j
-  JOIN public.repositories r ON r.id = j.target_repository_id
-  WHERE j.git_provider = 'github' AND j.pr_number IS NOT NULL
-    AND (
-      j.status = 'pr_opened'
-      OR (
-        j.status = 'failed'
-        AND j.pr_closed_without_merge
-        AND coalesce(j.completed_at, j.updated_at) >= now() - interval '14 days'
-        AND NOT EXISTS (
-          SELECT 1 FROM public.repository_seed_jobs o
-          WHERE o.assignment_id = j.assignment_id
-            AND o.id <> j.id
-            AND o.mode = j.mode
-            AND (o.target_group_id = j.target_group_id
-                 OR (o.target_group_id IS NULL AND j.target_group_id IS NULL AND o.target_profile_id = j.target_profile_id))
-            AND o.status <> 'cancelled'
-            AND public._seed_job_ordered_after(o.id, j.id)
+  WITH eligible AS (
+    SELECT j.id AS seed_job_id, j.class_id, j.assignment_id, j.target_repository_id, r.repository,
+           j.target_default_branch, j.pr_number, j.planned_tree_sha, j.updated_at,
+           (j.status = 'pr_opened') AS is_open,
+           row_number() OVER (PARTITION BY (j.status = 'pr_opened') ORDER BY j.updated_at, j.id) AS bucket_rn
+    FROM public.repository_seed_jobs j
+    JOIN public.repositories r ON r.id = j.target_repository_id
+    WHERE j.git_provider = 'github' AND j.pr_number IS NOT NULL
+      AND (
+        j.status = 'pr_opened'
+        OR (
+          j.status = 'failed'
+          AND j.pr_closed_without_merge
+          AND NOT EXISTS (
+            SELECT 1 FROM public.repository_seed_jobs o
+            WHERE o.assignment_id = j.assignment_id
+              AND o.id <> j.id
+              AND o.mode = j.mode
+              AND (o.target_group_id = j.target_group_id
+                   OR (o.target_group_id IS NULL AND j.target_group_id IS NULL AND o.target_profile_id = j.target_profile_id))
+              AND o.status <> 'cancelled'
+              AND public._seed_job_ordered_after(o.id, j.id)
+          )
         )
       )
-    )
-    AND j.updated_at <= now() - make_interval(mins => greatest(coalesce(p_min_age_minutes, 5), 0))
-  ORDER BY j.updated_at, j.id
-  LIMIT greatest(coalesce(p_limit, 50), 0);
+      AND j.updated_at <= now() - make_interval(mins => greatest(coalesce(p_min_age_minutes, 5), 0))
+  ),
+  lim AS (
+    SELECT greatest(coalesce(p_limit, 50), 0) AS n,
+           CASE
+             WHEN greatest(coalesce(p_limit, 50), 0) <= 1 THEN 0
+             ELSE greatest(greatest(coalesce(p_limit, 50), 0) / 5, 1)
+           END AS failed_reserve
+  )
+  SELECT e.seed_job_id, e.class_id, e.assignment_id, e.target_repository_id, e.repository,
+         e.target_default_branch, e.pr_number, e.planned_tree_sha, e.updated_at
+  FROM eligible e, lim
+  ORDER BY
+    CASE
+      WHEN lim.n <= 1 THEN 0
+      WHEN e.is_open AND e.bucket_rn <= (lim.n - lim.failed_reserve) THEN 0
+      WHEN NOT e.is_open AND e.bucket_rn <= lim.failed_reserve THEN 1
+      ELSE 2
+    END,
+    CASE WHEN lim.n <= 1 THEN 0 WHEN e.is_open THEN 0 ELSE 1 END,
+    e.updated_at,
+    e.seed_job_id
+  LIMIT (SELECT n FROM lim);
 $$;
 
 REVOKE ALL ON FUNCTION public.seed_reserve_grading_dispatch(bigint) FROM PUBLIC, anon, authenticated;
@@ -3240,7 +3648,8 @@ REVOKE ALL ON FUNCTION public.activate_seed_push_direct_submission(bigint, integ
 REVOKE ALL ON FUNCTION public.seed_claim_push_direct_ingestion(bigint, integer, uuid) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.cleanup_failed_seed_push_direct_submission(bigint, integer, uuid, bigint, text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.seed_retire_stale_push_direct_submission(bigint, integer, uuid, bigint) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.reconcile_seed_pull_request_closed(bigint, bigint, integer, boolean, text, boolean, text, uuid, text, boolean) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.reconcile_seed_pull_request_closed(bigint, bigint, integer, boolean, text, boolean, text, uuid, text, boolean, boolean) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.reopen_seed_pull_request(bigint, bigint, integer) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.list_open_seed_pull_requests_for_reconciliation(integer, integer) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.seed_reserve_grading_dispatch(bigint) TO service_role;
 GRANT EXECUTE ON FUNCTION public.seed_mark_grading_dispatched(bigint, integer) TO service_role;
@@ -3252,7 +3661,8 @@ GRANT EXECUTE ON FUNCTION public.activate_seed_push_direct_submission(bigint, in
 GRANT EXECUTE ON FUNCTION public.seed_claim_push_direct_ingestion(bigint, integer, uuid) TO service_role;
 GRANT EXECUTE ON FUNCTION public.cleanup_failed_seed_push_direct_submission(bigint, integer, uuid, bigint, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.seed_retire_stale_push_direct_submission(bigint, integer, uuid, bigint) TO service_role;
-GRANT EXECUTE ON FUNCTION public.reconcile_seed_pull_request_closed(bigint, bigint, integer, boolean, text, boolean, text, uuid, text, boolean) TO service_role;
+GRANT EXECUTE ON FUNCTION public.reconcile_seed_pull_request_closed(bigint, bigint, integer, boolean, text, boolean, text, uuid, text, boolean, boolean) TO service_role;
+GRANT EXECUTE ON FUNCTION public.reopen_seed_pull_request(bigint, bigint, integer) TO service_role;
 GRANT EXECUTE ON FUNCTION public.list_open_seed_pull_requests_for_reconciliation(integer, integer) TO service_role;
 
 -- ---------------------------------------------------------------------------------------------
@@ -3577,7 +3987,8 @@ BEGIN
           CONTINUE;
         END IF;
         UPDATE public.submissions
-        SET activate_on_ingestion_complete = false
+        SET activate_on_ingestion_complete = false,
+            yielded_seed_fallback_job_id = v_job_id
         WHERE id = v_blocker.id;
       END IF;
       PERFORM public._reevaluate_yielded_seed_job_locked(v_job_id);

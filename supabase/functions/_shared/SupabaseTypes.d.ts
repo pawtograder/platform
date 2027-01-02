@@ -13261,6 +13261,7 @@ export type Database = {
           staff_triggered: boolean;
           staged_generation: number | null;
           submitted_via: string | null;
+          yielded_seed_fallback_job_id: number | null;
         };
         Insert: {
           activate_on_ingestion_complete?: boolean;
@@ -13294,6 +13295,7 @@ export type Database = {
           staff_triggered?: boolean;
           staged_generation?: number | null;
           submitted_via?: string | null;
+          yielded_seed_fallback_job_id?: number | null;
         };
         Update: {
           activate_on_ingestion_complete?: boolean;
@@ -13327,6 +13329,7 @@ export type Database = {
           staff_triggered?: boolean;
           staged_generation?: number | null;
           submitted_via?: string | null;
+          yielded_seed_fallback_job_id?: number | null;
         };
         Relationships: [
           {
@@ -19366,6 +19369,7 @@ export type Database = {
       reconcile_seed_pull_request_closed: {
         Args: {
           p_base_branch?: string;
+          p_closed_without_merge?: boolean;
           p_error?: string;
           p_keep_repository_metadata?: boolean;
           p_lease_owner_token?: string;
@@ -19582,6 +19586,14 @@ export type Database = {
       renew_submission_ingestion_lease: {
         Args: { p_lease_token: string; p_submission_id: number };
         Returns: boolean;
+      };
+      reopen_seed_pull_request: {
+        Args: {
+          p_pr_number: number;
+          p_repository_id: number;
+          p_seed_job_id: number;
+        };
+        Returns: Json;
       };
       reorder_surveys_in_series: {
         Args: { p_ordinal_updates: Json; p_series_id: string };

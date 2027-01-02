@@ -28,9 +28,12 @@ SET LOCAL lock_timeout = '10s';
 -- ---------------------------------------------------------------------------------------------
 ALTER TABLE public.submissions
   ADD COLUMN IF NOT EXISTS seed_job_id bigint NULL
-    CONSTRAINT submissions_seed_job_id_fkey REFERENCES public.repository_seed_jobs(id) ON DELETE NO ACTION;
+    CONSTRAINT submissions_seed_job_id_fkey REFERENCES public.repository_seed_jobs(id) ON DELETE NO ACTION,
+  ADD COLUMN IF NOT EXISTS yielded_seed_fallback_job_id bigint NULL;
 COMMENT ON COLUMN public.submissions.seed_job_id IS
   'The seed job whose grading created this submission. repository_seed_jobs.resulting_submission_id points back, so the delete paths clear one before they delete the other.';
+COMMENT ON COLUMN public.submissions.yielded_seed_fallback_job_id IS
+  'Set when seed_repair_sweep activates an earlier yielded seed as a fallback because this newer pending push''s ingestion lease expired. If this push later reclaims or heartbeats and completes before any newer push, newer seed, or manual choice, complete_submission_ingestion_lease replaces the fallback seed.';
 
 -- What one push-direct ingestion of a seed holds, and what is left to do for a seed.
 ALTER TABLE public.repository_seed_jobs

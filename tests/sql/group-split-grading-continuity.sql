@@ -283,6 +283,7 @@ from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname in (
   'list_open_seed_pull_requests_for_reconciliation', 'create_submission_with_ingestion_lease', 'create_push_direct_submission_row', 'seed_repair_sweep',
   'delete_repository_rows', 'delete_rejected_submission_with_lease', 'delete_assignment_with_all_data', '_lock_seed_job_for_dispatch', '_lock_seed_job_for_retry',
   '_seed_job_is_ingesting', '_seed_dispatch_abandoned', '_seed_job_ordered_after', 'guard_user_role_during_seed', '_lock_seed_submitter', '_submission_matches_seed_job', '_seed_submission_superseded',
+  '_seed_submission_permanently_superseded', '_seed_blocking_pending_submission_id', '_reevaluate_yielded_seed_job_locked', 'reopen_seed_pull_request',
   '_activate_seed_submission', '_finish_seed_dispatch', '_seed_target_chose_since', 'push_direct_student_promotion_version', 'seed_claim_push_direct_ingestion',
   'cleanup_failed_seed_push_direct_submission', 'enqueue_post_seed_handout_sync', 'promote_push_direct_submission',
   'lookup_push_direct_submission_for_event', 'record_seed_merge_branch_left', 'claim_seed_merge_push');
@@ -2257,6 +2258,184 @@ select public.seed_repair_sweep();
 select pg_temp.check('15m Medium #11: repair sweep does NOT requeue dead-lettered grading job',
   pg_temp.msgs('dlq-grade') = 0,
   'msgs=' || pg_temp.msgs('dlq-grade') || ' ' || pg_temp.d('dlq-grade'));
+
+-- High #2 (re-review): repair sweep activating a yielded seed as fallback must NOT permanently suppress
+-- a newer pending push that later reclaims/heartbeats and completes, while still honoring any later manual choice.
+select pg_temp.mk_case(n) from unnest(array['rec-sw-first', 'rec-rc-first', 'rec-late-hb', 'rec-manual']) n;
+
+-- 15g2: sweep runs BEFORE reclaim + complete -> recovered newer push replaces fallback seed.
+select pg_temp.ingest('rec-sw-first');
+insert into s select 'rec-sw-first-newer', (pg_temp.svc(format(
+  'select public.create_submission_with_ingestion_lease(%s, %s, %L, %s, ''newer-sha-sw'', 210, 1, %L, null, %s)',
+  (pg_temp.c('rec-sw-first')).a, pg_temp.cls(), 'test-org-cont/rec-sw-first-target', (pg_temp.c('rec-sw-first')).tgt, pg_temp.token('rec-sw-first-newer'), (pg_temp.c('rec-sw-first')).tgt_group
+)) #>> '{}')::bigint;
+select pg_temp.complete('rec-sw-first', 'rec-sw-first', 1, 100);
+update public.submission_ingestion_leases set leased_at = now() - interval '3 minutes' where submission_id = pg_temp.s('rec-sw-first-newer');
+update public.submissions set ingestion_leased_at = now() - interval '3 minutes' where id = pg_temp.s('rec-sw-first-newer');
+select public.seed_repair_sweep();
+select pg_temp.svc(format('select public.claim_submission_ingestion_lease(%s, %L, 120)', pg_temp.s('rec-sw-first-newer'), pg_temp.token('rec-sw-first-reclaim')));
+select pg_temp.svc(format('select public.complete_submission_ingestion_lease(%s, %L, true)', pg_temp.s('rec-sw-first-newer'), pg_temp.token('rec-sw-first-reclaim')));
+select pg_temp.check('15g2 High #2: sweep-before-reclaim still lets recovered newer push replace fallback seed',
+  (select is_active from public.submissions where id = pg_temp.s('rec-sw-first-newer'))
+  and not (select is_active from public.submissions where id = pg_temp.s('rec-sw-first')),
+  concat_ws('|', (select is_active from public.submissions where id = pg_temp.s('rec-sw-first-newer')),
+                 (select is_active from public.submissions where id = pg_temp.s('rec-sw-first'))));
+
+-- 15g3: reclaim + complete BEFORE sweep -> newer push activates and sweep leaves it active.
+select pg_temp.ingest('rec-rc-first');
+insert into s select 'rec-rc-first-newer', (pg_temp.svc(format(
+  'select public.create_submission_with_ingestion_lease(%s, %s, %L, %s, ''newer-sha-rc'', 211, 1, %L, null, %s)',
+  (pg_temp.c('rec-rc-first')).a, pg_temp.cls(), 'test-org-cont/rec-rc-first-target', (pg_temp.c('rec-rc-first')).tgt, pg_temp.token('rec-rc-first-newer'), (pg_temp.c('rec-rc-first')).tgt_group
+)) #>> '{}')::bigint;
+select pg_temp.complete('rec-rc-first', 'rec-rc-first', 1, 100);
+update public.submission_ingestion_leases set leased_at = now() - interval '3 minutes' where submission_id = pg_temp.s('rec-rc-first-newer');
+update public.submissions set ingestion_leased_at = now() - interval '3 minutes' where id = pg_temp.s('rec-rc-first-newer');
+select pg_temp.svc(format('select public.claim_submission_ingestion_lease(%s, %L, 120)', pg_temp.s('rec-rc-first-newer'), pg_temp.token('rec-rc-first-reclaim')));
+select pg_temp.svc(format('select public.complete_submission_ingestion_lease(%s, %L, true)', pg_temp.s('rec-rc-first-newer'), pg_temp.token('rec-rc-first-reclaim')));
+select public.seed_repair_sweep();
+select pg_temp.check('15g3 High #2: reclaim-before-sweep activates newer push and sweep leaves it active',
+  (select is_active from public.submissions where id = pg_temp.s('rec-rc-first-newer'))
+  and not (select is_active from public.submissions where id = pg_temp.s('rec-rc-first'))
+  and (pg_temp.j('rec-rc-first')).yielded_to_pending_submission_id is null,
+  concat_ws('|', (select is_active from public.submissions where id = pg_temp.s('rec-rc-first-newer')),
+                 (select is_active from public.submissions where id = pg_temp.s('rec-rc-first'))));
+
+-- 15g4: late heartbeat + completion with original token AFTER sweep -> recovered newer push replaces fallback seed.
+select pg_temp.ingest('rec-late-hb');
+insert into s select 'rec-late-hb-newer', (pg_temp.svc(format(
+  'select public.create_submission_with_ingestion_lease(%s, %s, %L, %s, ''newer-sha-hb'', 212, 1, %L, null, %s)',
+  (pg_temp.c('rec-late-hb')).a, pg_temp.cls(), 'test-org-cont/rec-late-hb-target', (pg_temp.c('rec-late-hb')).tgt, pg_temp.token('rec-late-hb-newer'), (pg_temp.c('rec-late-hb')).tgt_group
+)) #>> '{}')::bigint;
+select pg_temp.complete('rec-late-hb', 'rec-late-hb', 1, 100);
+update public.submission_ingestion_leases set leased_at = now() - interval '3 minutes' where submission_id = pg_temp.s('rec-late-hb-newer');
+update public.submissions set ingestion_leased_at = now() - interval '3 minutes' where id = pg_temp.s('rec-late-hb-newer');
+select public.seed_repair_sweep();
+select pg_temp.svc(format('select public.renew_submission_ingestion_lease(%s, %L)', pg_temp.s('rec-late-hb-newer'), pg_temp.token('rec-late-hb-newer')));
+select pg_temp.svc(format('select public.complete_submission_ingestion_lease(%s, %L, true)', pg_temp.s('rec-late-hb-newer'), pg_temp.token('rec-late-hb-newer')));
+select pg_temp.check('15g4 High #2: late heartbeat + original-token completion after sweep still replaces fallback seed',
+  (select is_active from public.submissions where id = pg_temp.s('rec-late-hb-newer'))
+  and not (select is_active from public.submissions where id = pg_temp.s('rec-late-hb')),
+  concat_ws('|', (select is_active from public.submissions where id = pg_temp.s('rec-late-hb-newer')),
+                 (select is_active from public.submissions where id = pg_temp.s('rec-late-hb'))));
+
+-- 15g5: manual selection AFTER sweep -> manual choice stays active even when the older pending push later completes.
+select pg_temp.ingest('rec-manual');
+insert into s select 'rec-manual-old', pg_temp.mk_sub('rec-manual', 'old-manual-sha', interval '2 hours', false);
+insert into s select 'rec-manual-newer', (pg_temp.svc(format(
+  'select public.create_submission_with_ingestion_lease(%s, %s, %L, %s, ''newer-sha-man'', 213, 1, %L, null, %s)',
+  (pg_temp.c('rec-manual')).a, pg_temp.cls(), 'test-org-cont/rec-manual-target', (pg_temp.c('rec-manual')).tgt, pg_temp.token('rec-manual-newer'), (pg_temp.c('rec-manual')).tgt_group
+)) #>> '{}')::bigint;
+select pg_temp.complete('rec-manual', 'rec-manual', 1, 100);
+update public.submission_ingestion_leases set leased_at = now() - interval '3 minutes' where submission_id = pg_temp.s('rec-manual-newer');
+update public.submissions set ingestion_leased_at = now() - interval '3 minutes' where id = pg_temp.s('rec-manual-newer');
+select public.seed_repair_sweep();
+select pg_temp.try(format('select public.submission_set_active(%s)', pg_temp.s('rec-manual-old')), 'instr');
+select pg_temp.svc(format('select public.claim_submission_ingestion_lease(%s, %L, 120)', pg_temp.s('rec-manual-newer'), pg_temp.token('rec-manual-reclaim')));
+select pg_temp.svc(format('select public.complete_submission_ingestion_lease(%s, %L, true)', pg_temp.s('rec-manual-newer'), pg_temp.token('rec-manual-reclaim')));
+select pg_temp.check('15g5 High #2: manual selection after sweep is NOT overwritten when abandoned push recovers',
+  (select is_active from public.submissions where id = pg_temp.s('rec-manual-old'))
+  and not (select is_active from public.submissions where id = pg_temp.s('rec-manual-newer'))
+  and not (select is_active from public.submissions where id = pg_temp.s('rec-manual')),
+  concat_ws('|', (select is_active from public.submissions where id = pg_temp.s('rec-manual-old')),
+                 (select is_active from public.submissions where id = pg_temp.s('rec-manual-newer')),
+                 (select is_active from public.submissions where id = pg_temp.s('rec-manual'))));
+
+-- 15g6: push inserted BEFORE seed submission so fallback seed gets a strictly HIGHER ordinal than the push.
+select pg_temp.mk_case('rec-hi-ord');
+insert into s select 'rec-hi-ord-newer', (pg_temp.svc(format(
+  'select public.create_submission_with_ingestion_lease(%s, %s, %L, %s, ''newer-sha-hi-ord'', 214, 1, %L, null, %s)',
+  (pg_temp.c('rec-hi-ord')).a, pg_temp.cls(), 'test-org-cont/rec-hi-ord-target', (pg_temp.c('rec-hi-ord')).tgt, pg_temp.token('rec-hi-ord-newer'), (pg_temp.c('rec-hi-ord')).tgt_group
+)) #>> '{}')::bigint;
+select pg_temp.ingest('rec-hi-ord');
+select pg_temp.complete('rec-hi-ord', 'rec-hi-ord', 1, 100);
+update public.submission_ingestion_leases set leased_at = now() - interval '3 minutes' where submission_id = pg_temp.s('rec-hi-ord-newer');
+update public.submissions set ingestion_leased_at = now() - interval '3 minutes' where id = pg_temp.s('rec-hi-ord-newer');
+select public.seed_repair_sweep();
+select pg_temp.check('15g6a High #2 setup: fallback seed activated with strictly higher ordinal than blocking push',
+  (select is_active from public.submissions where id = pg_temp.s('rec-hi-ord'))
+  and (select ordinal from public.submissions where id = pg_temp.s('rec-hi-ord'))
+    > (select ordinal from public.submissions where id = pg_temp.s('rec-hi-ord-newer')),
+  concat_ws('|', (select ordinal from public.submissions where id = pg_temp.s('rec-hi-ord')),
+                 (select ordinal from public.submissions where id = pg_temp.s('rec-hi-ord-newer'))));
+select pg_temp.svc(format('select public.claim_submission_ingestion_lease(%s, %L, 120)', pg_temp.s('rec-hi-ord-newer'), pg_temp.token('rec-hi-ord-reclaim')));
+select pg_temp.svc(format('select public.complete_submission_ingestion_lease(%s, %L, true)', pg_temp.s('rec-hi-ord-newer'), pg_temp.token('rec-hi-ord-reclaim')));
+select pg_temp.check('15g6b High #2: recovered push replaces higher-ordinal fallback seed ordered before the push',
+  (select is_active from public.submissions where id = pg_temp.s('rec-hi-ord-newer'))
+  and not (select is_active from public.submissions where id = pg_temp.s('rec-hi-ord')),
+  concat_ws('|', (select is_active from public.submissions where id = pg_temp.s('rec-hi-ord-newer')),
+                 (select is_active from public.submissions where id = pg_temp.s('rec-hi-ord'))));
+
+-- Medium #4 (re-review): branch-reset merged PR is NOT recorded as pr_closed_without_merge and does NOT auto-recover.
+select pg_temp.mk_case('pr-reset', false, '{"status": "pr_opened", "pr_number": 12, "result_sha": null, "completed_at": null, "effective_handout_sha": "handout-1"}');
+create temp table fx_pr_reset_out as
+  select pg_temp.rpc(format('reconcile_seed_pull_request_closed(%s, %s, 12, false, null, false, ''merge not on main'', null, ''main'', false, false)',
+    (pg_temp.c('pr-reset')).job, (pg_temp.c('pr-reset')).tgt)) as first_out;
+select pg_temp.check('15n Medium #4: branch-reset merged PR sets pr_closed_without_merge=false, stays out of sweep, refuses auto-recovery',
+  (select first_out->>'status' = 'failed' from fx_pr_reset_out)
+  and not (pg_temp.j('pr-reset')).pr_closed_without_merge
+  and not exists (select 1 from public.list_open_seed_pull_requests_for_reconciliation(0) l where l.seed_job_id = (pg_temp.c('pr-reset')).job)
+  and (pg_temp.close_pr('pr-reset', 'true, ''returned-sha'', true')->>'already_reconciled') = 'true'
+  and (pg_temp.j('pr-reset')).status = 'failed'
+  and pg_temp.msgs('pr-reset') = 0,
+  concat_ws('|', (select first_out::text from fx_pr_reset_out), (pg_temp.j('pr-reset')).status, (pg_temp.j('pr-reset')).pr_closed_without_merge, pg_temp.msgs('pr-reset')));
+
+-- 15n2: missed reopen on an unmerged-closed PR followed by an invalid merge (off-branch / reset) clears pr_closed_without_merge.
+select pg_temp.mk_case('pr-reopen-reset', false, '{"status": "pr_opened", "pr_number": 12, "result_sha": null, "completed_at": null, "effective_handout_sha": "handout-1"}');
+select pg_temp.close_pr('pr-reopen-reset', 'false');
+create temp table fx_pr_reopen_reset_out as
+  select pg_temp.rpc(format('reconcile_seed_pull_request_closed(%s, %s, 12, false, null, false, ''retargeted after reopen'', null, ''dev'', false, false)',
+    (pg_temp.c('pr-reopen-reset')).job, (pg_temp.c('pr-reopen-reset')).tgt)) as out;
+select pg_temp.check('15n2 Medium #4: missed reopen + invalid merge clears pr_closed_without_merge and prevents future auto-recovery',
+  (select out->>'status' = 'failed' from fx_pr_reopen_reset_out)
+  and not (pg_temp.j('pr-reopen-reset')).pr_closed_without_merge
+  and not exists (select 1 from public.list_open_seed_pull_requests_for_reconciliation(0) l where l.seed_job_id = (pg_temp.c('pr-reopen-reset')).job)
+  and (pg_temp.close_pr('pr-reopen-reset', 'true, ''returned-after-reopen'', true')->>'already_reconciled') = 'true'
+  and (pg_temp.j('pr-reopen-reset')).status = 'failed'
+  and pg_temp.msgs('pr-reopen-reset') = 0,
+  concat_ws('|', (select out::text from fx_pr_reopen_reset_out), (pg_temp.j('pr-reopen-reset')).status, (pg_temp.j('pr-reopen-reset')).pr_closed_without_merge));
+
+-- Medium #5 (re-review): reopen restores eligible job to pr_opened, and day-15 missed delivery still sweeps and grades once.
+select pg_temp.mk_case(n, false, '{"status": "pr_opened", "pr_number": 12, "result_sha": null, "completed_at": null, "effective_handout_sha": "handout-1"}')
+from unnest(array['pr-reopen-rpc', 'pr-day15', 'pr-prio-open']) n;
+select pg_temp.close_pr('pr-reopen-rpc', 'false');
+select pg_temp.check('15o Medium #5: reopen_seed_pull_request restores unmerged-closed job to pr_opened',
+  (pg_temp.rpc(format('reopen_seed_pull_request(%s, %s, 12)', (pg_temp.c('pr-reopen-rpc')).job, (pg_temp.c('pr-reopen-rpc')).tgt))->>'ok')::boolean
+  and (pg_temp.j('pr-reopen-rpc')).status = 'pr_opened'
+  and not (pg_temp.j('pr-reopen-rpc')).pr_closed_without_merge
+  and (pg_temp.j('pr-reopen-rpc')).completed_at is null
+  and (pg_temp.j('pr-reopen-rpc')).error is null,
+  concat_ws('|', (pg_temp.j('pr-reopen-rpc')).status, (pg_temp.j('pr-reopen-rpc')).pr_closed_without_merge));
+
+-- Day 15 missed delivery: closed 15 days ago, reopened and merged on day 15 without webhook delivery.
+select pg_temp.close_pr('pr-day15', 'false');
+update public.repository_seed_jobs
+set completed_at = now() - interval '15 days', updated_at = now() - interval '15 days'
+where id = (pg_temp.c('pr-day15')).job;
+select pg_temp.check('15p Medium #5: day-15 missed delivery is still swept, completes once, and reserves grading once across redelivery',
+  exists (select 1 from public.list_open_seed_pull_requests_for_reconciliation(0) l where l.seed_job_id = (pg_temp.c('pr-day15')).job)
+  and pg_temp.close_pr('pr-day15', 'true, ''day15-merge-sha'', true')->>'status' = 'completed'
+  and pg_temp.close_pr('pr-day15', 'true, ''day15-merge-sha'', true')->>'already_reconciled' = 'true'
+  and pg_temp.msgs('pr-day15') = 1
+  and (pg_temp.reserve('pr-day15')->>'ok')::boolean
+  and not coalesce((pg_temp.reserve('pr-day15')->>'ok')::boolean, false),
+  concat_ws('|', pg_temp.js('pr-day15'), 'msgs=' || pg_temp.msgs('pr-day15'), pg_temp.d('pr-day15')));
+
+-- Priority + non-starvation check: pr_opened comes ahead of older unmerged-closed failed jobs,
+-- AND a small page limit full of pr_opened rows still reserves a slot so failed rows cannot starve.
+select pg_temp.mk_case(n, false, '{"status": "pr_opened", "pr_number": 12, "result_sha": null, "completed_at": null, "effective_handout_sha": "handout-1"}')
+from unnest(array['pr-prio-closed', 'pr-prio-open2', 'pr-prio-open3']) n;
+select pg_temp.close_pr('pr-prio-closed', 'false');
+update public.repository_seed_jobs set updated_at = now() - interval '30 days' where id = (pg_temp.c('pr-prio-closed')).job;
+update public.repository_seed_jobs set updated_at = now() - interval '10 minutes' where id = (pg_temp.c('pr-prio-open')).job;
+update public.repository_seed_jobs set updated_at = now() - interval '11 minutes' where id = (pg_temp.c('pr-prio-open2')).job;
+update public.repository_seed_jobs set updated_at = now() - interval '12 minutes' where id = (pg_temp.c('pr-prio-open3')).job;
+select pg_temp.check('15q Medium #5: list_open_seed_pull_requests_for_reconciliation prioritizes pr_opened ahead of older failed rows',
+  (select array_position(array_agg(l.seed_job_id), (pg_temp.c('pr-prio-open')).job)
+        < array_position(array_agg(l.seed_job_id), (pg_temp.c('pr-prio-closed')).job)
+   from public.list_open_seed_pull_requests_for_reconciliation(0, 500) l));
+select pg_temp.check('15q2 Medium #5: bounded page full of pr_opened rows still reserves a slot for unmerged-closed failed rows',
+  exists (select 1 from public.list_open_seed_pull_requests_for_reconciliation(0, 3) l where l.seed_job_id = (pg_temp.c('pr-prio-closed')).job)
+  and (select count(*) from public.list_open_seed_pull_requests_for_reconciliation(0, 3)) = 3);
 
 set constraints all immediate;
 

@@ -1010,6 +1010,24 @@ select pg_temp.check('16c merging into an already-graded group updates the moved
    where assignment_id = pg_temp.a('lb-merge')
      and public_profile_id = (select public_profile_id from public.user_roles where class_id = pg_temp.cls() and private_profile_id = pg_temp.priv('s1'))));
 
+-- Medium #3 (re-review): fractional max_score (e.g. 0.25, which rounds to integer 0) must NOT abort publish
+-- via check_max_score_positive; must delegate to upsert_assignment_leaderboard_entry which clamps max_score >= 1.
+select pg_temp.mk_a('lb-frac');
+select pg_temp.mk_group('lb-frac', 'src', 's1'), pg_temp.mk_group('lb-frac', 'dst', 's2');
+insert into fx_s select 'lb-frac-dst', pg_temp.submit('lb-frac', 'dst', 'lb-frac-dst');
+insert into public.grader_results (class_id, submission_id, score, max_score, lint_passed, lint_output, lint_output_format)
+values (pg_temp.cls(), (select id from fx_s where name = 'lb-frac-dst'), 0.25, 0.25, true, '', 'text');
+select pg_temp.keep('lb-frac', 'lb-frac', jsonb_build_array(pg_temp.t('lb-frac', '{"type": "merge_to_group", "from": ["src"], "into": "dst", "join": ["s1"], "seed": false}')));
+select pg_temp.check('16d Medium #3: fractional max_score (0.25) merge does not abort publish and clamps leaderboard max_score to 1',
+  (select autograder_score = 0 and max_score = 1 and submission_id = (select id from fx_s where name = 'lb-frac-dst')
+   from public.assignment_leaderboard
+   where assignment_id = pg_temp.a('lb-frac')
+     and public_profile_id = (select public_profile_id from public.user_roles where class_id = pg_temp.cls() and private_profile_id = pg_temp.priv('s1'))),
+  (select concat_ws('|', autograder_score, max_score, submission_id)
+   from public.assignment_leaderboard
+   where assignment_id = pg_temp.a('lb-frac')
+     and public_profile_id = (select public_profile_id from public.user_roles where class_id = pg_temp.cls() and private_profile_id = pg_temp.priv('s1'))));
+
 -- ---------------------------------------------------------------------------------------------
 \o
 \pset format unaligned

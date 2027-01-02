@@ -95,7 +95,7 @@ const retryLater = (message: string) =>
 
 /** What a closed pull request means for its seed. `error` says why its work isn't on the default branch. */
 type SeedMerge =
-  | { landed: false; error: string }
+  | { landed: false; closedWithoutMerge: boolean; error: string }
   | { landed: true; mergeCommitSha: string; treeMatches: boolean; keepRepositoryMetadata: boolean };
 
 /**
@@ -110,16 +110,21 @@ async function inspectMerge(
   pr: SeedPullRequestState,
   deps: SeedReconcileDeps
 ): Promise<SeedMerge> {
-  if (!pr.merged) return { landed: false, error: "Seed PR closed without merging" };
+  if (!pr.merged) return { landed: false, closedWithoutMerge: true, error: "Seed PR closed without merging" };
   const live = await deps.getDefaultBranchHead(target.repository);
   if (!live) throw retryLater(`The default branch of ${target.repository} can't be read`);
   const planned = job.target_default_branch ?? live.branch;
   if (pr.base !== planned) {
-    return { landed: false, error: `Seed PR was merged into ${pr.base}, not into the default branch ${planned}` };
+    return {
+      landed: false,
+      closedWithoutMerge: false,
+      error: `Seed PR was merged into ${pr.base}, not into the default branch ${planned}`
+    };
   }
   if (live.branch !== planned) {
     return {
       landed: false,
+      closedWithoutMerge: false,
       error: `The default branch is ${live.branch} now, not ${planned}, where the seed PR was merged`
     };
   }
@@ -136,7 +141,11 @@ async function inspectMerge(
     return ancestry === "ancestor";
   };
   if (!(await wasAt(merge, live.sha))) {
-    return { landed: false, error: `The merge ${merge} of the seed PR is not on ${planned} any more` };
+    return {
+      landed: false,
+      closedWithoutMerge: false,
+      error: `The merge ${merge} of the seed PR is not on ${planned} any more`
+    };
   }
   const tree = await deps.getCommitTreeSha(target.repository, merge);
   const treeMatches = job.planned_tree_sha !== null && tree === job.planned_tree_sha;
@@ -203,7 +212,8 @@ export async function reconcileSeedPullRequest(
       p_error: (merge.landed ? null : merge.error) as string,
       p_lease_owner_token: lease.ownerToken,
       p_base_branch: current.base,
-      p_keep_repository_metadata: merge.landed && merge.keepRepositoryMetadata
+      p_keep_repository_metadata: merge.landed && merge.keepRepositoryMetadata,
+      p_closed_without_merge: !merge.landed && merge.closedWithoutMerge
     });
     if (rpcError) throw rpcError;
     result = data as unknown as Reconciled;
@@ -229,6 +239,60 @@ export async function reconcileSeedPullRequest(
     if (syncError) throw syncError;
   }
   return { outcome: "reconciled", status: result.status, alreadyReconciled: result.already_reconciled === true };
+}
+
+/**
+ * Restores an unmerged-closed seed job back to active `pr_opened` tracking when its PR is reopened.
+ * If the PR has already been closed again (e.g. reopened and quickly merged before this delivery ran),
+ * delegates to `reconcileSeedPullRequest` so the merge is not missed.
+ */
+export async function reconcileSeedPullRequestReopened(
+  adminSupabase: Admin,
+  target: { repositoryId: number; repository: string },
+  pr: SeedPullRequestState,
+  deps: SeedReconcileDeps
+): Promise<SeedReconcileOutcome> {
+  const jobId = seedJobOfBranch(pr.headRef);
+  if (jobId === null) return { outcome: "ignored", reason: "not_a_seed_branch" };
+  if (pr.headRepoFullName?.toLowerCase() !== target.repository.toLowerCase()) {
+    return { outcome: "ignored", reason: "from_another_repository" };
+  }
+
+  const { data: job, error: jobError } = await adminSupabase
+    .from("repository_seed_jobs")
+    .select("id")
+    .eq("id", jobId)
+    .eq("target_repository_id", target.repositoryId)
+    .maybeSingle();
+  if (jobError) throw jobError;
+  if (!job) return { outcome: "ignored", reason: "job_not_found" };
+
+  const lease = await waitForLease(adminSupabase, target.repositoryId, deps);
+  let current: SeedPullRequestState;
+  let result: { ok: boolean; status?: string; reason?: string; already_open?: boolean } | null = null;
+  try {
+    current = await deps.getPullRequest(target.repository, pr.number);
+    if (current.state === "open") {
+      // function-grants: service-role
+      const { data, error: rpcError } = await adminSupabase.rpc("reopen_seed_pull_request", {
+        p_seed_job_id: jobId,
+        p_repository_id: target.repositoryId,
+        p_pr_number: pr.number
+      });
+      if (rpcError) throw rpcError;
+      result = data as unknown as { ok: boolean; status?: string; reason?: string; already_open?: boolean };
+    }
+  } finally {
+    await lease.release();
+  }
+
+  if (current.state === "closed") {
+    return await reconcileSeedPullRequest(adminSupabase, target, current, deps);
+  }
+  if (!result?.ok) {
+    return { outcome: "ignored", reason: result?.reason ?? "refused" };
+  }
+  return { outcome: "reconciled", status: result.status, alreadyReconciled: result.already_open === true };
 }
 
 async function waitForLease(adminSupabase: Admin, repositoryId: number, deps: SeedReconcileDeps) {
@@ -331,10 +395,18 @@ export async function sweepSeedPullRequests(
       if (await deps.isPaused?.(row.repository.split("/")[0])) continue;
       counts.checked++;
       const pr = await deps.getPullRequest(row.repository, row.pr_number);
-      if (pr.state === "open") continue;
+      const target = { repositoryId: row.target_repository_id, repository: row.repository };
+      if (pr.state === "open") {
+        // Missed reopen webhook: restore eligible unmerged-closed ('failed') job back to active 'pr_opened' tracking.
+        if (claimedRow.status === "failed") {
+          const reopened = await reconcileSeedPullRequestReopened(adminSupabase, target, pr, deps);
+          if (reopened.outcome === "reconciled") counts.reconciled++;
+          deps.log?.({ msg: "seed pull request reopened by sweep", seed_job_id: row.seed_job_id, ...reopened });
+        }
+        continue;
+      }
       // An already-failed (unmerged-closed) job only needs reconciliation if the PR was later merged.
       if (claimedRow.status === "failed" && !pr.merged) continue;
-      const target = { repositoryId: row.target_repository_id, repository: row.repository };
       const result = await reconcileSeedPullRequest(adminSupabase, target, pr, deps);
       if (result.outcome === "reconciled") counts.reconciled++;
       deps.log?.({ msg: "seed pull request swept", seed_job_id: row.seed_job_id, ...result });

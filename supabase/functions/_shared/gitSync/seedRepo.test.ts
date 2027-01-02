@@ -1474,3 +1474,141 @@ gitTest(
     assertEquals([out.status, out.resultSha, await l.target.ref(BRANCH)], ["completed", planned, planned]);
   }
 );
+
+gitTest(
+  "fork: stale metadata on both sides where H3 reverts H2 preserves H3 instead of restoring H2",
+  { fork: true, sourceWork: null },
+  async (l) => {
+    const h3 = await l.handout.commitOn("main", V1, { message: "undo H2\n" });
+    l.input.latestHandoutSha = h3;
+    await l.source.git(["fetch", "-q", l.handout.gitDir, `${h3}:refs/heads/trunk`]);
+    l.job.source_sha = await l.source.commitOn("trunk", WORK, { message: "on H3\n" });
+    l.job.source_handout_sha = null;
+    await l.target.git(["fetch", "-q", l.handout.gitDir, `${l.h[2]}:refs/heads/main`]);
+    l.job.expected_target_sha = await l.target.commitOn("main", { ...V2, "solo.py": "1\n" }, { message: "on H2\n" });
+    const out = await l.run();
+    assertEquals(out.status, "completed", out.error);
+    assertEquals(text(await l.target.git(["merge-base", out.resultSha!, h3])), h3);
+    assertEquals(await l.target.show(out.resultSha!, "README.md"), "v1\n");
+    assertEquals(l.job.source_handout_sha, h3);
+    assertEquals(l.job.effective_handout_sha, h3);
+  }
+);
+
+gitTest(
+  "fork: stale metadata on both sides saves resolved base for crash-after-plan reconstruction",
+  { fork: true, sourceWork: null },
+  async (l) => {
+    const h3 = await l.handout.commitOn(
+      "main",
+      { ...V2, "README.md": "v3\n", "main.py": lines([1, "handout fix v3"]) },
+      { message: "H3\n" }
+    );
+    l.input.latestHandoutSha = h3;
+    // Source advanced to H2 outside Pawtograder (DB still says H1), then added student work on line 12.
+    await l.source.git(["fetch", "-q", l.handout.gitDir, `${l.h[2]}:refs/heads/trunk`]);
+    l.job.source_sha = await l.source.commitOn(
+      "trunk",
+      { ...V2, "main.py": lines([1, "handout fix"], [12, "student work"]), "answer.py": "42\n" },
+      { message: "on H2\n" }
+    );
+    l.job.source_handout_sha = null;
+    // Target advanced to H3 + solo commit outside Pawtograder (DB still says H1).
+    await l.target.git(["fetch", "-q", l.handout.gitDir, `${h3}:refs/heads/main`]);
+    l.job.expected_target_sha = await l.target.commitOn(
+      "main",
+      { ...V2, "README.md": "v3\n", "main.py": lines([1, "handout fix v3"]), "solo.py": "1\n" },
+      { message: "on H3\n" }
+    );
+    await l.crash("plan");
+    assertEquals(l.job.source_handout_sha, l.h[2]);
+    assertEquals(l.job.effective_handout_sha, h3);
+    const out = await l.run();
+    assertEquals(out.status, "completed", out.error);
+    assertEquals(await l.target.show(out.resultSha!, "README.md"), "v3\n");
+    assertEquals(await l.target.show(out.resultSha!, "main.py"), lines([1, "handout fix v3"], [12, "student work"]));
+  }
+);
+
+gitTest(
+  "fork: ambiguous handout history on the source stops with handout_conflict",
+  { fork: true, sourceWork: null },
+  async (l) => {
+    // Two incomparable handout branches merged into the handout default branch, and both merged into source.
+    const branchA = await l.handout.commit(
+      { ...V1, "a.txt": "a\n" },
+      { parents: [l.h[1]], message: "handout branch A\n" }
+    );
+    const branchB = await l.handout.commit(
+      { ...V1, "b.txt": "b\n" },
+      { parents: [l.h[1]], message: "handout branch B\n" }
+    );
+    const tip = await l.handout.commit(
+      { ...V1, "a.txt": "a\n", "b.txt": "b\n" },
+      { parents: [branchA, branchB], message: "merge A and B\n" }
+    );
+    await l.handout.setRef("refs/heads/main", tip);
+    l.input.latestHandoutSha = tip;
+    await l.source.git(["fetch", "-q", l.handout.gitDir, `${branchA}:refs/heads/ha`, `${branchB}:refs/heads/hb`]);
+    l.job.source_sha = await l.source.commit(
+      { ...V1, "a.txt": "a\n", "b.txt": "b\n", "answer.py": "42\n" },
+      { parents: [branchA, branchB], message: "source merges both handout branches\n" }
+    );
+    await l.source.setRef("refs/heads/trunk", l.job.source_sha);
+    l.job.source_handout_sha = null;
+    l.job.expected_target_sha = await l.target.commitOn("main", { ...V1, "solo.py": "1\n" }, { message: "solo\n" });
+    const out = await l.run();
+    assertEquals(out.status, "handout_conflict");
+    assertEquals(l.metadata, []);
+  }
+);
+
+gitTest(
+  "fork: ancestor fast path resolves actual source handout instead of persisting stale H1 provenance",
+  { fork: true, sourceWork: null, targetAt: 1 },
+  async (l) => {
+    // Target stays at H1 (ancestor of source); source advanced to H2 + student work outside Pawtograder (DB still says H1).
+    await l.source.git(["fetch", "-q", l.handout.gitDir, `${l.h[2]}:refs/heads/trunk`]);
+    l.job.source_sha = await l.source.commitOn(
+      "trunk",
+      { ...V2, "main.py": lines([1, "handout fix"], [12, "student work"]), "answer.py": "42\n" },
+      { message: "on H2\n" }
+    );
+    l.job.source_handout_sha = null;
+    const out = await l.run();
+    assertEquals(out.status, "completed", out.error);
+    assertEquals(l.job.source_handout_sha, l.h[2]);
+    assertEquals(l.job.effective_handout_sha, l.h[2]);
+    assertEquals(l.metadata[0].handoutSha, l.h[2]);
+  }
+);
+
+gitTest(
+  "import: stale source metadata where source advanced to H2 and target is at H3 (reverting H2) preserves H3",
+  { ...IMPORT, sourceWork: null },
+  async (l) => {
+    const h3 = await l.handout.commitOn("main", V1, { message: "undo H2\n" });
+    l.input.latestHandoutSha = h3;
+    // Source descends from H1 -> H2 + student work, while DB still records H1.
+    await l.source.git(["fetch", "-q", l.handout.gitDir, `+${l.h[2]}:refs/heads/trunk`]);
+    l.job.source_sha = await l.source.commitOn("trunk", { ...V2, "answer.py": "42\n" }, { message: "on H2\n" });
+    l.job.source_handout_sha = null;
+    l.input.source.provisioningBaseSha = l.h[1];
+    l.input.source.provisioningHandoutSha = l.h[1];
+    l.input.source.verifiedHandoutSha = l.h[1];
+    l.input.source.syncedRepoSha = l.h[1];
+    // Target was provisioned at H3 (non-fork separate commit with V1 files).
+    const tBase = await l.target.commit(V1, { message: "target H3\n" });
+    await l.target.setRef("refs/heads/main", tBase);
+    l.input.target.provisioningBaseSha = tBase;
+    l.input.target.provisioningHandoutSha = h3;
+    l.input.target.verifiedHandoutSha = h3;
+    l.job.expected_target_sha = tBase;
+    const out = await l.run();
+    assertEquals(out.status, "completed", out.error);
+    const C = (await l.target.ref(BRANCH))!;
+    assertEquals(await l.target.show(C, "README.md"), "v1\n");
+    assertEquals(l.job.source_handout_sha, l.h[2]);
+    assertEquals(l.job.effective_handout_sha, h3);
+  }
+);

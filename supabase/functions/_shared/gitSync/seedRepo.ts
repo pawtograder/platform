@@ -264,11 +264,15 @@ interface Draft {
   commit: string;
   tree: string;
   handoutSha: string | null;
+  /** The resolved handout base under `sourceSha` (saved on the plan for crash-after-plan reconstruction). */
+  sourceHandoutSha: string | null;
 }
 
 class Seeder {
   readonly local: GitContext;
   readonly #contexts = new Map<SeedRole, Promise<GitContext>>();
+  /** Cached fetched handout tips for this attempt so `#resolveForkHandout` queries the handout remote at most once. */
+  #handoutTipsPromise?: Promise<string[] | null>;
   /** Whether the source holds nothing but the handout. Decided before the target's objects are here. */
   #sourceIsUntouched = false;
   /** The job's, or the derived one. A saved plan is rebuilt from the one saved with it, also when that is null. */
@@ -366,7 +370,7 @@ class Seeder {
     if ("status" in draft) return draft;
     const plan: SeedPlan = {
       source_sha: sourceSha,
-      source_handout_sha: this.#sourceHandoutSha,
+      source_handout_sha: draft.sourceHandoutSha,
       expected_target_sha: head.sha,
       effective_handout_sha: draft.handoutSha,
       planned_result_sha: draft.commit,
@@ -387,38 +391,43 @@ class Seeder {
    */
   async #draftMain(targetSha: string, sourceSha: string, sourceTree: string): Promise<Draft | SeedOutcome> {
     const { target, forkMode } = this.input;
-    const from = this.#sourceHandoutSha;
+    const recordedFrom = this.#sourceHandoutSha;
     // The handout it started from is still its handout only while nothing was synced or copied into it. A later sync whose
     // handout could not be verified leaves it unknown.
     const neverSynced = target.syncedRepoSha === null || target.syncedRepoSha === target.provisioningBaseSha;
     const recordedTo = target.verifiedHandoutSha ?? (neverSynced ? target.provisioningHandoutSha : null);
     let tree = sourceTree;
-    let handoutSha = from;
+    let sourceHandoutSha = recordedFrom;
+    let handoutSha = recordedFrom;
     if (forkMode && !(await isAncestor(this.gitDir, targetSha, sourceSha, this.local))) {
-      if (from === null || recordedTo === null) {
+      if (recordedFrom === null || recordedTo === null) {
         return stop(
           "handout_conflict",
           "the handout revision of the source or the target is unknown, so handout changes could be reverted"
         );
       }
-      if (!(await this.#fetchHandout(from)) || !(await this.#fetchHandout(recordedTo))) {
-        return stop("handout_conflict", `handout revision ${from} or ${recordedTo} can't be fetched`);
+      if (!(await this.#fetchHandout(recordedFrom)) || !(await this.#fetchHandout(recordedTo))) {
+        return stop("handout_conflict", `handout revision ${recordedFrom} or ${recordedTo} can't be fetched`);
       }
-      // Verify the handout commits actually present in the target's history before trusting DB metadata: the target
-      // fork may have been fast-forwarded or merged with a newer handout outside Pawtograder.
-      const to = await this.#resolveForkTargetHandout(targetSha, recordedTo);
+      // Verify the newest handout commit actually present in BOTH the source and target histories before choosing
+      // the merge base: either fork may have synced or merged a newer handout outside Pawtograder (including a
+      // handout commit that reverted an earlier handout change).
+      const from = await this.#resolveForkHandout(sourceSha, recordedFrom);
+      if (from === null) {
+        return stop(
+          "handout_conflict",
+          "the source fork's actual handout history could not be verified, so handout changes could be reverted"
+        );
+      }
+      const to = await this.#resolveForkHandout(targetSha, recordedTo);
       if (to === null) {
         return stop(
           "handout_conflict",
           "the target fork's actual handout history could not be verified, so handout changes could be reverted"
         );
       }
-      if (!(await isAncestor(this.gitDir, from, sourceSha, this.local))) {
-        return stop(
-          "handout_conflict",
-          `the source commit ${sourceSha} does not descend from its recorded handout ${from}`
-        );
-      }
+      sourceHandoutSha = from;
+      handoutSha = from;
       // A source already past the target's actual handout holds the newer files. Nothing would be reverted.
       if (from !== to && !(await isAncestor(this.gitDir, to, from, this.local))) {
         if (!(await isAncestor(this.gitDir, from, to, this.local))) {
@@ -429,54 +438,85 @@ class Seeder {
         tree = merged;
         handoutSha = to;
       }
+    } else if (forkMode && recordedFrom !== null) {
+      // Ancestor fast path in fork mode: targetSha is already an ancestor of sourceSha, so no handout merge is
+      // needed, but the source may have advanced past its recorded handout outside Pawtograder. Resolve the
+      // actual newest handout present in sourceSha so we do not persist stale provenance on the target.
+      if (!(await this.#fetchHandout(recordedFrom))) {
+        return stop("handout_conflict", `handout revision ${recordedFrom} can't be fetched`);
+      }
+      const from = await this.#resolveForkHandout(sourceSha, recordedFrom);
+      if (from === null) {
+        return stop(
+          "handout_conflict",
+          "the source fork's actual handout history could not be verified, so handout provenance could be stale"
+        );
+      }
+      sourceHandoutSha = from;
+      handoutSha = from;
     }
-    return { commit: await this.#commitMain(targetSha, sourceSha, sourceTree, tree), tree, handoutSha };
+    return {
+      commit: await this.#commitMain(targetSha, sourceSha, sourceTree, tree),
+      tree,
+      handoutSha,
+      sourceHandoutSha
+    };
+  }
+
+  /** Fetches the handout repository tips once per attempt. Returns null if the handout remote cannot be read. */
+  #getHandoutTips(): Promise<string[] | null> {
+    this.#handoutTipsPromise ??= (async () => {
+      const tips: string[] = [];
+      if (this.input.handoutRepository !== null) {
+        let head: Head | null;
+        try {
+          head = await lsRemoteDefaultBranch(
+            { gitDir: this.gitDir, repo: this.input.handoutRepository },
+            await this.#git("handout")
+          );
+        } catch (e) {
+          if (e instanceof GitSyncError && e.kind === "unfetchable") return null;
+          throw e;
+        }
+        if (head !== null) {
+          if (!(await this.#fetchHandout(head.sha))) return null;
+          tips.push(head.sha);
+        }
+      }
+      if (this.input.latestHandoutSha !== null && !tips.includes(this.input.latestHandoutSha)) {
+        if (await this.#fetchHandout(this.input.latestHandoutSha)) {
+          tips.push(this.input.latestHandoutSha);
+        }
+      }
+      return tips;
+    })();
+    return this.#handoutTipsPromise;
   }
 
   /**
-   * Returns the unique newest handout commit actually present in `targetSha` (at least `recordedTo`), or `null` when
-   * the target's handout history cannot be verified cleanly.
+   * Returns the unique newest handout commit actually present in `commitSha` (at least `recordedLowerBound`), or
+   * `null` when the fork's handout history is ambiguous or cannot be verified cleanly.
    */
-  async #resolveForkTargetHandout(targetSha: string, recordedTo: string): Promise<string | null> {
-    if (!(await isAncestor(this.gitDir, recordedTo, targetSha, this.local))) return null;
-    const tips: string[] = [];
-    if (this.input.handoutRepository !== null) {
-      let head: Head | null;
-      try {
-        head = await lsRemoteDefaultBranch(
-          { gitDir: this.gitDir, repo: this.input.handoutRepository },
-          await this.#git("handout")
-        );
-      } catch (e) {
-        if (e instanceof GitSyncError && e.kind === "unfetchable") return null;
-        throw e;
-      }
-      if (head !== null) {
-        if (!(await this.#fetchHandout(head.sha))) return null;
-        tips.push(head.sha);
-      }
-    }
-    if (this.input.latestHandoutSha !== null && !tips.includes(this.input.latestHandoutSha)) {
-      if (await this.#fetchHandout(this.input.latestHandoutSha)) {
-        tips.push(this.input.latestHandoutSha);
-      }
-    }
+  async #resolveForkHandout(commitSha: string, recordedLowerBound: string): Promise<string | null> {
+    if (!(await isAncestor(this.gitDir, recordedLowerBound, commitSha, this.local))) return null;
+    const tips = await this.#getHandoutTips();
+    if (tips === null) return null;
     if (tips.length === 0) {
-      return targetSha === recordedTo ? recordedTo : null;
+      return commitSha === recordedLowerBound ? recordedLowerBound : null;
     }
 
-    const found = new Set<string>([recordedTo]);
+    const found = new Set<string>([recordedLowerBound]);
     const visited = new Set<string>();
     const searchFrom = async (tip: string): Promise<void> => {
       if (visited.has(tip)) return;
       visited.add(tip);
-      if (await isAncestor(this.gitDir, tip, recordedTo, this.local)) return;
-      if (await isAncestor(this.gitDir, tip, targetSha, this.local)) {
+      if (await isAncestor(this.gitDir, tip, recordedLowerBound, this.local)) return;
+      if (await isAncestor(this.gitDir, tip, commitSha, this.local)) {
         found.add(tip);
         return;
       }
       const listResult = await runGitChecked(
-        { op: "rev-list", gitDir: this.gitDir, include: tip, exclude: recordedTo, firstParent: true },
+        { op: "rev-list", gitDir: this.gitDir, include: tip, exclude: recordedLowerBound, firstParent: true },
         this.local
       );
       const firstParents = new TextDecoder()
@@ -488,7 +528,7 @@ class Seeder {
       let hi = firstParents.length;
       while (lo < hi) {
         const mid = (lo + hi) >> 1;
-        if (await isAncestor(this.gitDir, firstParents[mid], targetSha, this.local)) {
+        if (await isAncestor(this.gitDir, firstParents[mid], commitSha, this.local)) {
           hi = mid;
         } else {
           lo = mid + 1;
@@ -497,7 +537,7 @@ class Seeder {
       if (lo < firstParents.length) {
         found.add(firstParents[lo]);
       }
-      const total = await revListCount(this.gitDir, tip, recordedTo, this.local);
+      const total = await revListCount(this.gitDir, tip, recordedLowerBound, this.local);
       if (total > firstParents.length) {
         for (let i = 0; i < lo; i++) {
           const parents = await this.#commitParents(firstParents[i]);
@@ -835,7 +875,7 @@ class Seeder {
     }
     await this.#persist({
       source_sha: sourceSha,
-      source_handout_sha: this.#sourceHandoutSha,
+      source_handout_sha: draft.sourceHandoutSha,
       expected_target_sha: head.sha,
       effective_handout_sha: draft.handoutSha,
       planned_result_sha: draft.commit,
@@ -856,14 +896,14 @@ class Seeder {
   async #draftImport(targetSha: string, sourceSha: string): Promise<Draft | SeedOutcome> {
     const { job, target } = this.input;
     const tree = await this.#tree(sourceSha);
-    const from = this.#sourceHandoutSha;
+    let from = this.#sourceHandoutSha;
     const original = target.provisioningHandoutSha;
     const current = target.verifiedHandoutSha ?? original;
     const base =
       target.provisioningBaseSha !== null && (await this.#contains(target.provisioningBaseSha, targetSha))
         ? target.provisioningBaseSha
         : null;
-    const asIs: Draft = { commit: sourceSha, tree, handoutSha: from };
+    const asIs: Draft = { commit: sourceSha, tree, handoutSha: from, sourceHandoutSha: from };
 
     if (base !== null && (await isAncestor(this.gitDir, base, sourceSha, this.local))) return asIs;
     if (job.import_mode === "orphan_branch") return asIs;
@@ -877,8 +917,26 @@ class Seeder {
       }
       return stop("handout_conflict", "the target's starting commit or a handout revision could not be verified");
     }
+    // When the source actually descends from its recorded handout (fork mode or direct handout merges),
+    // resolve the newest handout commit reachable in sourceSha so stale DB metadata cannot pick an
+    // outdated merge base and restore reverted handout changes.
+    if ((await this.#fetchHandout(from)) && (await isAncestor(this.gitDir, from, sourceSha, this.local))) {
+      const resolved = await this.#resolveForkHandout(sourceSha, from);
+      if (resolved === null) {
+        return stop(
+          "handout_conflict",
+          "the source's actual handout history could not be verified, so handout changes could be reverted"
+        );
+      }
+      from = resolved;
+    }
     if (from === original || from === current) {
-      return { ...asIs, commit: await this.#commit(tree, [base, sourceSha], sourceSha, false) };
+      return {
+        commit: await this.#commit(tree, [base, sourceSha], sourceSha, false),
+        tree,
+        handoutSha: from,
+        sourceHandoutSha: from
+      };
     }
 
     if (!(await this.#fetchHandout(from)) || !(await this.#fetchHandout(original))) {
@@ -895,7 +953,8 @@ class Seeder {
     return {
       commit: await this.#commit(merged, [base, sourceSha], sourceSha, false),
       tree: merged,
-      handoutSha: original
+      handoutSha: original,
+      sourceHandoutSha: from
     };
   }
 

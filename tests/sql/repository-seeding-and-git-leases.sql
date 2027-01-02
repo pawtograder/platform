@@ -890,7 +890,8 @@ with t as (
   returning assignment_id, id
 ) insert into fx_t select * from t;
 select pg_temp.mk_group('copy-src', 'team-alpha', 's1', 's2');
-select pg_temp.try(format('select public.copy_groups_from_assignment(%s, %s, %s)', pg_temp.cls(), pg_temp.a('copy-src'), pg_temp.a('copy-dst')), 'instr');
+create temp table fx_copy_out(step text, out text);
+insert into fx_copy_out select 'first', pg_temp.try(format('select public.copy_groups_from_assignment(%s, %s, %s)', pg_temp.cls(), pg_temp.a('copy-src'), pg_temp.a('copy-dst')), 'instr');
 select pg_temp.mk_repo('copy-src', 'copy-src-repo', pg_temp.g('copy-src', 'team-alpha'), null, true);
 select pg_temp.mk_repo('copy-dst', 'copy-dst-repo',
   (select id from public.assignment_groups where assignment_id = pg_temp.a('copy-dst') and name = 'team-alpha' and archived_at is null),
@@ -898,11 +899,26 @@ select pg_temp.mk_repo('copy-dst', 'copy-dst-repo',
 insert into j values ('copy-pending', pg_temp.mk_job('copy-dst', 'copy-src-repo',
   (select id from public.assignment_groups where assignment_id = pg_temp.a('copy-dst') and name = 'team-alpha' and archived_at is null),
   null, 'pending', pg_temp.privs('s1', 's2'), jsonb_build_object('target_repository_id', pg_temp.r('copy-dst-repo'))));
+insert into j values ('copy-pending-import', pg_temp.mk_job('copy-dst', 'copy-src-repo',
+  (select id from public.assignment_groups where assignment_id = pg_temp.a('copy-dst') and name = 'team-alpha' and archived_at is null),
+  null, 'pending', pg_temp.privs('s1', 's2'), jsonb_build_object('mode', 'import_branch', 'target_repository_id', pg_temp.r('copy-dst-repo'))));
+create temp table fx_copy_members_before as
+  select id, profile_id from public.assignment_groups_members
+  where assignment_id = pg_temp.a('copy-dst') order by id;
 -- Identical re-copy: same roster, no membership change.
-select pg_temp.try(format('select public.copy_groups_from_assignment(%s, %s, %s)', pg_temp.cls(), pg_temp.a('copy-src'), pg_temp.a('copy-dst')), 'instr');
-select pg_temp.check('10a Medium #10: identical copy_groups_from_assignment re-copy keeps pending seed job',
-  pg_temp.status(pg_temp.j('copy-pending')) = 'pending',
-  pg_temp.status(pg_temp.j('copy-pending')));
+insert into fx_copy_out select 'second', pg_temp.try(format('select public.copy_groups_from_assignment(%s, %s, %s)', pg_temp.cls(), pg_temp.a('copy-src'), pg_temp.a('copy-dst')), 'instr');
+select pg_temp.check('10a Medium #10: identical copy_groups_from_assignment re-copy succeeds, keeps member row ids and pending seed/import jobs',
+  (select out !~ '^[0-9A-Z]{5}: ' and (out::jsonb->>'groups_processed')::int = 1 and (out::jsonb->>'members_copied')::int = 2 from fx_copy_out where step = 'first')
+  and (select out !~ '^[0-9A-Z]{5}: ' and (out::jsonb->>'groups_processed')::int = 1 and (out::jsonb->>'members_copied')::int = 0 and (out::jsonb->>'memberships_removed')::int = 0 from fx_copy_out where step = 'second')
+  and (select array_agg(id order by id) from fx_copy_members_before)
+    = (select array_agg(id order by id) from public.assignment_groups_members where assignment_id = pg_temp.a('copy-dst'))
+  and pg_temp.status(pg_temp.j('copy-pending')) = 'pending'
+  and pg_temp.status(pg_temp.j('copy-pending-import')) = 'pending',
+  concat_ws('|',
+    (select out from fx_copy_out where step = 'first'),
+    (select out from fx_copy_out where step = 'second'),
+    pg_temp.status(pg_temp.j('copy-pending')),
+    pg_temp.status(pg_temp.j('copy-pending-import'))));
 
 \o
 select case when ok then 'PASS' else 'FAIL' end as result, name, coalesce(detail, '') as detail

@@ -1079,51 +1079,47 @@ BEGIN
 
   -- Students merged into an existing group that already has a graded active submission inherit its score
   -- on the leaderboard (the target submission's is_active did not change, so the submission trigger did not fire).
+  -- Delegate to upsert_assignment_leaderboard_entry so clamping (e.g. fractional max_score < 0.5) and
+  -- best-effort exception handling match the normal grading trigger and never abort publish.
   IF cardinality(v_target_group_ids) > 0 THEN
-    INSERT INTO public.assignment_leaderboard (
-      assignment_id,
-      class_id,
-      public_profile_id,
-      autograder_score,
-      max_score,
-      submission_id,
-      updated_at
-    )
-    SELECT
-      p_assignment_id,
-      p_class_id,
-      ur.public_profile_id,
-      gr.score,
-      COALESCE(NULLIF(gr.max_score, 0), NULLIF(v_assignment.autograder_points, 0), 100),
-      s.id,
-      now()
-    FROM (
-      SELECT DISTINCT (p->>'target_group_id')::bigint AS group_id, m::uuid AS profile_id
-      FROM jsonb_array_elements(v_plan) p,
-           jsonb_array_elements_text(p->'target_member_ids') m
-      WHERE p->>'target_group_id' IS NOT NULL
-    ) moved
-    JOIN public.user_roles ur
-      ON ur.private_profile_id = moved.profile_id
-     AND ur.class_id = p_class_id
-    JOIN public.submissions s
-      ON s.assignment_id = p_assignment_id
-     AND s.assignment_group_id = moved.group_id
-     AND s.is_active = true
-    JOIN LATERAL (
-      SELECT g.score, g.max_score
-      FROM public.grader_results g
-      WHERE g.submission_id = s.id
-        AND g.rerun_for_submission_id IS NULL
-      ORDER BY g.id DESC
-      LIMIT 1
-    ) gr ON true
-    ON CONFLICT (assignment_id, public_profile_id)
-    DO UPDATE SET
-      autograder_score = EXCLUDED.autograder_score,
-      max_score = EXCLUDED.max_score,
-      submission_id = EXCLUDED.submission_id,
-      updated_at = now();
+    FOR t IN
+      SELECT jsonb_build_object(
+        'public_profile_id', ur.public_profile_id,
+        'score', gr.score,
+        'max_score', COALESCE(NULLIF(gr.max_score, 0), NULLIF(v_assignment.autograder_points, 0), 100),
+        'submission_id', s.id
+      )
+      FROM (
+        SELECT DISTINCT (p->>'target_group_id')::bigint AS group_id, m::uuid AS profile_id
+        FROM jsonb_array_elements(v_plan) p,
+             jsonb_array_elements_text(p->'target_member_ids') m
+        WHERE p->>'target_group_id' IS NOT NULL
+      ) moved
+      JOIN public.user_roles ur
+        ON ur.private_profile_id = moved.profile_id
+       AND ur.class_id = p_class_id
+      JOIN public.submissions s
+        ON s.assignment_id = p_assignment_id
+       AND s.assignment_group_id = moved.group_id
+       AND s.is_active = true
+      JOIN LATERAL (
+        SELECT g.score, g.max_score
+        FROM public.grader_results g
+        WHERE g.submission_id = s.id
+          AND g.rerun_for_submission_id IS NULL
+        ORDER BY g.id DESC
+        LIMIT 1
+      ) gr ON true
+    LOOP
+      PERFORM public.upsert_assignment_leaderboard_entry(
+        p_assignment_id,
+        p_class_id,
+        (t->>'public_profile_id')::uuid,
+        (t->>'score')::numeric,
+        (t->>'max_score')::numeric,
+        (t->>'submission_id')::bigint
+      );
+    END LOOP;
   END IF;
 
   -- 8. Lineage, copies, reviews and archiving
