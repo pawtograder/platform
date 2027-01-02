@@ -457,6 +457,35 @@ Deno.test(
   }
 );
 
+Deno.test(
+  "findSeedMergePush: High #6 does not suppress a push for an unmerged-closed PR superseded by a newer seed job",
+  async () => {
+    const olderFailed = seedJob({
+      id: 12,
+      status: "failed",
+      pr_number: 4,
+      seed_ordered_at: "2026-11-09T10:00:00Z",
+      created_at: "2026-11-09T10:00:00Z"
+    });
+    const newerPending = seedJob({
+      id: 13,
+      status: "pending",
+      pr_number: null,
+      seed_ordered_at: "2026-11-09T11:00:00Z",
+      created_at: "2026-11-09T11:00:00Z"
+    });
+    const { client } = fakeSupabase({ repository_seed_jobs: [olderFailed, newerPending] });
+    const found = await findSeedMergePush(
+      client,
+      defaultPush(),
+      1,
+      () => Promise.resolve([mergedPull({ number: 4 })]),
+      new Sentry.Scope()
+    );
+    assertEquals(found, null);
+  }
+);
+
 const seedMessage = (job: number) => `Start from cs101/hw1-old [skip ci]\n\nPawtograder-Seed-Job-Id: ${job}\nX: y`;
 
 Deno.test("isDirectSeedPush: the worker's push of a commit that a seed planned or ended with", async () => {

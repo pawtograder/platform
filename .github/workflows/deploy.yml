@@ -878,8 +878,17 @@ jobs:
             echo "::error file=$suite::$migration is present but its SQL suite $suite is missing."
             exit 1
           fi
+          backfill="$(compgen -G 'supabase/migrations/*_assignment_group_archival_and_lineage_backfill.sql' | head -n 1 || true)"
+          slug_idx="$(compgen -G 'supabase/migrations/*_assignment_groups_slug_indexes.sql' | head -n 1 || true)"
+          finalize="$(compgen -G 'supabase/migrations/*_assignment_groups_finalize_constraints.sql' | head -n 1 || true)"
+          combined=/tmp/assignment_group_archival_and_lineage.sql
+          if [ -n "$backfill" ] && [ -n "$slug_idx" ] && [ -n "$finalize" ]; then
+            cat "$backfill" "$slug_idx" "$finalize" > "$combined"
+          else
+            cp "$migration" "$combined"
+          fi
           container="supabase_db_${SUPABASE_PROJECT}"
-          docker cp "$migration" "$container:/tmp/assignment_group_archival_and_lineage.sql"
+          docker cp "$combined" "$container:/tmp/assignment_group_archival_and_lineage.sql"
           docker exec -i "$container" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
             -v migration=/tmp/assignment_group_archival_and_lineage.sql < "$suite"
 

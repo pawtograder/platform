@@ -6,7 +6,7 @@ import { useCapability, useIsAdmin, useIsInstructor } from "@/hooks/useClassProf
 import { useAllStudentRoles } from "@/hooks/useCourseController";
 import { createClient } from "@/utils/supabase/client";
 import type { AssignmentGroupWithMembersAndMentor } from "@/utils/supabase/DatabaseTypes";
-import { Box, Button, Code, Text, VStack } from "@chakra-ui/react";
+import { Box, Button, Code, HStack, Spinner, Text, VStack } from "@chakra-ui/react";
 import * as Sentry from "@sentry/nextjs";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
@@ -32,30 +32,81 @@ export function useCanTransitionGroups(): boolean {
   return isInstructor || isAdmin;
 }
 
+export type GroupRepoTransitionsFlag = {
+  status: "loading" | "error" | "ready";
+  /** Known boolean when `status === "ready"`, null while loading or on error. */
+  enabled: boolean | null;
+  /** Re-runs the lookup after an error. */
+  retry: () => void;
+};
+
 /**
  * Whether splits and merges can copy repositories on this site. Only administrators can read system_settings, so this
- * asks the database function, which answers only those who can split and merge groups of the course. False for everybody
- * else, until the answer is in, and when the lookup fails: the database refuses a copy while the setting is off. Pass
- * false for `enabled` to not ask.
+ * asks the database function, which answers only those who can split and merge groups of the course. Reports explicit
+ * loading and error states so callers never treat an unresolved or failed lookup as "copying off". Pass false for
+ * `enabled` to not ask.
  */
-export function useGroupRepoTransitionsEnabled(courseId: number, enabled = true): boolean {
+export function useGroupRepoTransitionsEnabled(courseId: number, enabled = true): GroupRepoTransitionsFlag {
   const canTransition = useCanTransitionGroups();
   const shouldAsk = enabled && canTransition;
-  const [isOn, setIsOn] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const key = `${attempt}:${courseId}`;
+  const [state, setState] = useState<{
+    key: string;
+    status: "ready" | "error";
+    enabled: boolean | null;
+  } | null>(null);
+
   useEffect(() => {
     if (!shouldAsk) return;
     let cancelled = false;
     const load = async () => {
       const { data, error } = await createClient().rpc("group_repo_transitions_enabled", { p_class_id: courseId });
       if (error) throw error;
-      if (!cancelled) setIsOn(data === true);
+      if (!cancelled) setState({ key, status: "ready", enabled: data === true });
     };
-    load().catch((error) => Sentry.captureException(error));
+    load().catch((error) => {
+      Sentry.captureException(error);
+      if (!cancelled) setState({ key, status: "error", enabled: null });
+    });
     return () => {
       cancelled = true;
     };
-  }, [courseId, shouldAsk]);
-  return shouldAsk && isOn;
+  }, [courseId, shouldAsk, key]);
+
+  const retry = useCallback(() => setAttempt((n) => n + 1), []);
+  return useMemo<GroupRepoTransitionsFlag>(() => {
+    if (!shouldAsk) return { status: "ready", enabled: false, retry };
+    if (state === null || state.key !== key) return { status: "loading", enabled: null, retry };
+    return { status: state.status, enabled: state.enabled, retry };
+  }, [shouldAsk, state, key, retry]);
+}
+
+/** Shows loading or error feedback while checking the site's repository-copy setting. */
+export function TransitionFlagStatus({ flag, required }: { flag: GroupRepoTransitionsFlag; required: boolean }) {
+  if (!required || flag.status === "ready") return null;
+  if (flag.status === "loading") {
+    return (
+      <HStack>
+        <Spinner size="sm" />
+        <Text fontSize="sm">Checking whether repository copying is enabled…</Text>
+      </HStack>
+    );
+  }
+  return (
+    <Alert
+      status="error"
+      role="alert"
+      title="Could not check whether repository copying is enabled"
+      endElement={
+        <Button size="xs" variant="outline" onClick={flag.retry}>
+          Try again
+        </Button>
+      }
+    >
+      Nothing can be staged until the site setting is loaded.
+    </Alert>
+  );
 }
 
 /** The name of a group or student. */
@@ -160,6 +211,7 @@ export function LookupProblem({
   return (
     <Alert
       status="error"
+      role="alert"
       title={failed ? "The repositories and submissions could not be loaded" : "Some repositories could not be read"}
       endElement={
         <Button size="xs" variant="outline" onClick={onRetry}>

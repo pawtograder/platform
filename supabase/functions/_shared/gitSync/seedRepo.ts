@@ -202,6 +202,8 @@ export interface SeedOutcome {
   /** Set only when nothing was pushed but a submission must still be ordered. */
   seedOrderedAt?: string;
   pullRequest?: { number: number; url: string };
+  /** True when the seed's pull request was discovered closed without merging. */
+  prClosedWithoutMerge?: boolean;
   /** The caller should call `enqueue_post_seed_handout_sync` after it releases the lease. */
   needsHandoutSync: boolean;
 }
@@ -300,10 +302,10 @@ class Seeder {
     const refused = job.planned_result_sha === null ? this.#checkApprovedHead(head) : this.#checkPlannedBranch(head);
     if (refused) return refused;
 
-    // The source first, while the scratch repository is empty. The two can share history, and a commit that only the
-    // target has must not pass for one of the source's.
-    await this.#fetch("source", sourceSha);
     if (job.planned_result_sha === null) {
+      // The source first, while the scratch repository is empty. The two can share history, and a commit that only the
+      // target has must not pass for one of the source's.
+      await this.#fetch("source", sourceSha);
       this.#sourceHandoutSha ??= await this.#deriveSourceHandout(sourceSha);
       this.#sourceIsUntouched = await this.#isUntouched(sourceSha);
     }
@@ -384,28 +386,44 @@ class Seeder {
    * H2 is already merged. The H1 to H2 change is therefore merged into the files, or the seed stops.
    */
   async #draftMain(targetSha: string, sourceSha: string, sourceTree: string): Promise<Draft | SeedOutcome> {
-    const { job, target, forkMode } = this.input;
+    const { target, forkMode } = this.input;
     const from = this.#sourceHandoutSha;
     // The handout it started from is still its handout only while nothing was synced or copied into it. A later sync whose
     // handout could not be verified leaves it unknown.
     const neverSynced = target.syncedRepoSha === null || target.syncedRepoSha === target.provisioningBaseSha;
-    const to = target.verifiedHandoutSha ?? (neverSynced ? target.provisioningHandoutSha : null);
+    const recordedTo = target.verifiedHandoutSha ?? (neverSynced ? target.provisioningHandoutSha : null);
     let tree = sourceTree;
     let handoutSha = from;
-    // Two unknown revisions are not known to be the same one.
-    const isSameHandout = from !== null && from === to;
-    if (forkMode && !isSameHandout && !(await isAncestor(this.gitDir, targetSha, sourceSha, this.local))) {
-      if (from === null || to === null) {
+    if (forkMode && !(await isAncestor(this.gitDir, targetSha, sourceSha, this.local))) {
+      if (from === null || recordedTo === null) {
         return stop(
           "handout_conflict",
           "the handout revision of the source or the target is unknown, so handout changes could be reverted"
         );
       }
-      if (!(await this.#fetchHandout(from)) || !(await this.#fetchHandout(to))) {
-        return stop("handout_conflict", `handout revision ${from} or ${to} can't be fetched`);
+      if (!(await this.#fetchHandout(from)) || !(await this.#fetchHandout(recordedTo))) {
+        return stop("handout_conflict", `handout revision ${from} or ${recordedTo} can't be fetched`);
       }
-      // A source already past the target's handout holds the newer files. Nothing would be reverted.
-      if (!(await isAncestor(this.gitDir, to, from, this.local))) {
+      // Verify the handout commits actually present in the target's history before trusting DB metadata: the target
+      // fork may have been fast-forwarded or merged with a newer handout outside Pawtograder.
+      const to = await this.#resolveForkTargetHandout(targetSha, recordedTo);
+      if (to === null) {
+        return stop(
+          "handout_conflict",
+          "the target fork's actual handout history could not be verified, so handout changes could be reverted"
+        );
+      }
+      if (!(await isAncestor(this.gitDir, from, sourceSha, this.local))) {
+        return stop(
+          "handout_conflict",
+          `the source commit ${sourceSha} does not descend from its recorded handout ${from}`
+        );
+      }
+      // A source already past the target's actual handout holds the newer files. Nothing would be reverted.
+      if (from !== to && !(await isAncestor(this.gitDir, to, from, this.local))) {
+        if (!(await isAncestor(this.gitDir, from, to, this.local))) {
+          return stop("handout_conflict", handoutConflict(from, to));
+        }
         const merged = await this.#mergeHandout(from, to, sourceSha);
         if (merged === null) return stop("handout_conflict", handoutConflict(from, to));
         tree = merged;
@@ -413,6 +431,112 @@ class Seeder {
       }
     }
     return { commit: await this.#commitMain(targetSha, sourceSha, sourceTree, tree), tree, handoutSha };
+  }
+
+  /**
+   * Returns the unique newest handout commit actually present in `targetSha` (at least `recordedTo`), or `null` when
+   * the target's handout history cannot be verified cleanly.
+   */
+  async #resolveForkTargetHandout(targetSha: string, recordedTo: string): Promise<string | null> {
+    if (!(await isAncestor(this.gitDir, recordedTo, targetSha, this.local))) return null;
+    const tips: string[] = [];
+    if (this.input.handoutRepository !== null) {
+      let head: Head | null;
+      try {
+        head = await lsRemoteDefaultBranch(
+          { gitDir: this.gitDir, repo: this.input.handoutRepository },
+          await this.#git("handout")
+        );
+      } catch (e) {
+        if (e instanceof GitSyncError && e.kind === "unfetchable") return null;
+        throw e;
+      }
+      if (head !== null) {
+        if (!(await this.#fetchHandout(head.sha))) return null;
+        tips.push(head.sha);
+      }
+    }
+    if (this.input.latestHandoutSha !== null && !tips.includes(this.input.latestHandoutSha)) {
+      if (await this.#fetchHandout(this.input.latestHandoutSha)) {
+        tips.push(this.input.latestHandoutSha);
+      }
+    }
+    if (tips.length === 0) {
+      return targetSha === recordedTo ? recordedTo : null;
+    }
+
+    const found = new Set<string>([recordedTo]);
+    const visited = new Set<string>();
+    const searchFrom = async (tip: string): Promise<void> => {
+      if (visited.has(tip)) return;
+      visited.add(tip);
+      if (await isAncestor(this.gitDir, tip, recordedTo, this.local)) return;
+      if (await isAncestor(this.gitDir, tip, targetSha, this.local)) {
+        found.add(tip);
+        return;
+      }
+      const listResult = await runGitChecked(
+        { op: "rev-list", gitDir: this.gitDir, include: tip, exclude: recordedTo, firstParent: true },
+        this.local
+      );
+      const firstParents = new TextDecoder()
+        .decode(listResult.stdout)
+        .split("\n")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      let lo = 0;
+      let hi = firstParents.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (await isAncestor(this.gitDir, firstParents[mid], targetSha, this.local)) {
+          hi = mid;
+        } else {
+          lo = mid + 1;
+        }
+      }
+      if (lo < firstParents.length) {
+        found.add(firstParents[lo]);
+      }
+      const total = await revListCount(this.gitDir, tip, recordedTo, this.local);
+      if (total > firstParents.length) {
+        for (let i = 0; i < lo; i++) {
+          const parents = await this.#commitParents(firstParents[i]);
+          for (let p = 1; p < parents.length; p++) {
+            await searchFrom(parents[p]);
+          }
+        }
+      }
+    };
+
+    for (const tip of tips) {
+      await searchFrom(tip);
+    }
+
+    const candidates = [...found];
+    const maximal: string[] = [];
+    for (const c of candidates) {
+      let dominated = false;
+      for (const other of candidates) {
+        if (other !== c && (await isAncestor(this.gitDir, c, other, this.local))) {
+          dominated = true;
+          break;
+        }
+      }
+      if (!dominated) maximal.push(c);
+    }
+    return maximal.length === 1 ? maximal[0] : null;
+  }
+
+  async #commitParents(commit: string): Promise<string[]> {
+    const result = await runGitChecked(
+      { op: "cat-file", gitDir: this.gitDir, object: commit, mode: "commit" },
+      this.local
+    );
+    const header = new TextDecoder().decode(result.stdout).split("\n\n", 1)[0];
+    return header
+      .split("\n")
+      .filter((line) => line.startsWith("parent "))
+      .map((line) => line.slice("parent ".length).trim());
   }
 
   async #commitMain(targetSha: string, sourceSha: string, sourceTree: string, tree: string): Promise<string> {
@@ -444,11 +568,16 @@ class Seeder {
     // Nor does the planned commit count while the pull request is open or was closed: a person decides, as the webhook
     // and the sweep see it too.
     if (pr) return this.#unmergedPr(pr);
-    if (await this.#wasAt(planned, head.sha)) return await this.#finishMain(planned, head.sha, saved);
+    if (await this.#wasAt(planned, head.sha)) {
+      const observedHead = await this.#verifyCommitOnDefaultBranch(head.branch, planned);
+      if (typeof observedHead !== "string") return observedHead;
+      return await this.#finishMain(planned, observedHead, saved);
+    }
     if (head.sha !== expected) {
       return stop("target_diverged", `${target.repository} moved from ${expected} to ${head.sha} during the seed`);
     }
 
+    await this.#fetch("source", sourceSha);
     const sourceTree = await this.#tree(sourceSha);
     let tree: string | null = sourceTree;
     if (job.effective_handout_sha !== this.#sourceHandoutSha) {
@@ -475,6 +604,8 @@ class Seeder {
     const git = await this.#git("target");
     const at = { gitDir: this.gitDir, repo: target.repository };
     await this.#confirmCollaborators();
+    const movedBefore = await this.#checkLiveDefaultBranch(head.branch);
+    if (movedBefore) return movedBefore;
 
     if (plan.backup_branch !== null) {
       const branch = { ...at, branch: plan.backup_branch, branchKind: "transition" as const };
@@ -486,6 +617,8 @@ class Seeder {
         return stop("target_diverged", `backup branch ${plan.backup_branch} already points at ${existing.sha}`);
       }
       await this.#stepDone("backup");
+      const movedAfterBackup = await this.#checkLiveDefaultBranch(head.branch);
+      if (movedAfterBackup) return movedAfterBackup;
     }
 
     try {
@@ -504,7 +637,44 @@ class Seeder {
       return await this.#seedByPullRequest(head, plan);
     }
     await this.#stepDone("push");
-    return await this.#finishMain(plan.planned_result_sha, plan.planned_result_sha, plan);
+    const observedHead = await this.#verifyCommitOnDefaultBranch(head.branch, plan.planned_result_sha);
+    if (typeof observedHead !== "string") return observedHead;
+    return await this.#finishMain(plan.planned_result_sha, observedHead, plan);
+  }
+
+  async #checkLiveDefaultBranch(expectedBranch: string): Promise<SeedOutcome | null> {
+    const { target } = this.input;
+    const now = await lsRemoteDefaultBranch(
+      { gitDir: this.gitDir, repo: target.repository },
+      await this.#git("target")
+    );
+    if (now === null) {
+      return stop("target_diverged", `${target.repository} has no default branch anymore`);
+    }
+    if (now.branch !== expectedBranch) {
+      return stop(
+        "target_diverged",
+        `the default branch of ${target.repository} changed from ${expectedBranch} to ${now.branch} during the seed`
+      );
+    }
+    return null;
+  }
+
+  /**
+   * Verifies that `expectedBranch` is still the target's live default branch and `commitSha` is on its first-parent
+   * history. Returns the observed default-branch head SHA, or `target_diverged`.
+   */
+  async #verifyCommitOnDefaultBranch(expectedBranch: string, commitSha: string): Promise<string | SeedOutcome> {
+    const now = await lsRemoteDefaultBranch(
+      { gitDir: this.gitDir, repo: this.input.target.repository },
+      await this.#git("target")
+    );
+    if (now?.branch === expectedBranch) await this.#fetch("target", now.sha);
+    if (now?.branch !== expectedBranch || !(await this.#wasAt(commitSha, now.sha))) {
+      const where = now ? `${now.branch} at ${now.sha}` : "the default branch";
+      return stop("target_diverged", `the seed commit ${commitSha} is not on ${where}`);
+    }
+    return now.sha;
   }
 
   /** Records the seed on the target's row, unless an earlier attempt already did. */
@@ -579,7 +749,7 @@ class Seeder {
     const pullRequest = { number: pr.number, url: pr.url };
     return pr.state === "open"
       ? { status: "pr_opened", pullRequest, needsHandoutSync: false }
-      : { ...stop("failed", "Seed PR closed without merging"), pullRequest };
+      : { ...stop("failed", "Seed PR closed without merging"), pullRequest, prClosedWithoutMerge: true };
   }
 
   /** A pull request counts only from this job's branch in the target itself, into the default branch. */
@@ -744,6 +914,7 @@ class Seeder {
         ? imported(branch, planned, tree)
         : stop("target_diverged", `branch ${branch} points at ${existing.sha}, not at the planned ${planned}`);
     }
+    await this.#fetch("source", sourceSha);
     const rebuilt = await this.#rebuildImport(sourceSha, planned, tree);
     if (rebuilt !== planned) return stop("failed", rebuildMismatch(planned, rebuilt));
     return await this.#pushImport(branch, planned, tree);

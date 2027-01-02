@@ -21,21 +21,32 @@ import { useMemo, useState } from "react";
 import { useGroupManagement } from "./GroupManagementContext";
 import { useLiveState } from "./transitionData";
 import {
+  type GroupRepoTransitionsFlag,
   IncompleteReviews,
   LookupProblem,
   SourceCommits,
   takenNameError,
+  TransitionFlagStatus,
   unreadableOwners,
   useOwnerNames,
   useSourceSelection
 } from "./transitionFields";
-import { copyUnavailableReason, groupKey, hasOwnWork, profileKey, type StagedGroupTransition } from "./transitionPlan";
+import {
+  copyUnavailableReason,
+  groupKey,
+  hasOwnWork,
+  type OwnerKey,
+  profileKey,
+  type StagedGroupTransition
+} from "./transitionPlan";
+
+const NO_OWNERS: OwnerKey[] = [];
 
 type Props = {
   group: AssignmentGroupWithMembersAndMentor;
   groups: AssignmentGroupWithMembersAndMentor[];
   assignment: Assignment;
-  transitionsEnabled: boolean;
+  transitionsFlag: GroupRepoTransitionsFlag;
   /** A staged split to change. */
   editing?: StagedGroupTransition;
   onClose: () => void;
@@ -75,7 +86,7 @@ function suggestedName(groupName: string, taken: readonly string[]): string {
   }
 }
 
-function SplitGroupForm({ group, groups, assignment, transitionsEnabled, editing, onClose }: Props) {
+function SplitGroupForm({ group, groups, assignment, transitionsFlag, editing, onClose }: Props) {
   const { addStagedTransition, stagedTransitions } = useGroupManagement();
   const names = useOwnerNames(groups);
   const memberIds = useMemo(() => group.assignment_groups_members.map((m) => m.profile_id), [group]);
@@ -108,12 +119,14 @@ function SplitGroupForm({ group, groups, assignment, transitionsEnabled, editing
   const [keepSolo, setKeepSolo] = useState<string[]>(editing?.keepSoloProfiles ?? []);
   const [allowSmall, setAllowSmall] = useState(false);
 
-  const unavailable = copyUnavailableReason(assignment.repo_mode, transitionsEnabled);
+  const repoSupportsCopy = copyUnavailableReason(assignment.repo_mode, true) === null;
+  const flagReady = !repoSupportsCopy || transitionsFlag.status === "ready";
+  const unavailable = flagReady ? copyUnavailableReason(assignment.repo_mode, transitionsFlag.enabled === true) : null;
   const owners = useMemo(
-    () => [source, ...(canWorkAlone ? memberIds.map(profileKey) : [])],
-    [source, canWorkAlone, memberIds]
+    () => (flagReady ? [source, ...(canWorkAlone ? memberIds.map(profileKey) : [])] : NO_OWNERS),
+    [flagReady, source, canWorkAlone, memberIds]
   );
-  const { live, loading, failed, reload } = useLiveState(assignment, owners, unavailable === null);
+  const { live, loading, failed, reload } = useLiveState(assignment, owners, flagReady && unavailable === null);
   const sourceOwners = useMemo(() => [source], [source]);
   const { sources, choose } = useSourceSelection(sourceOwners, live, editing?.sources);
 
@@ -161,6 +174,7 @@ function SplitGroupForm({ group, groups, assignment, transitionsEnabled, editing
         ? "Every new group needs at least one student."
         : null;
   const canStage =
+    flagReady &&
     live !== null &&
     problem === null &&
     unreadable.length === 0 &&
@@ -318,15 +332,17 @@ function SplitGroupForm({ group, groups, assignment, transitionsEnabled, editing
             </Alert>
           )}
 
-          {loading && (
+          <TransitionFlagStatus flag={transitionsFlag} required={repoSupportsCopy} />
+
+          {flagReady && loading && (
             <HStack>
               <Spinner size="sm" />
               <Text fontSize="sm">Looking up repositories and submissions…</Text>
             </HStack>
           )}
-          <LookupProblem failed={failed} unreadable={unreadable} names={names} onRetry={reload} />
+          {flagReady && <LookupProblem failed={failed} unreadable={unreadable} names={names} onRetry={reload} />}
 
-          {live && (
+          {flagReady && live && (
             <>
               {unavailable !== null || (sources.length === 0 && unreadable.length === 0) ? (
                 <VStack align="flex-start" gap={1}>

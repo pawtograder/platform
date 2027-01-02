@@ -20,23 +20,33 @@ import { useMemo, useState } from "react";
 import { useGroupManagement } from "./GroupManagementContext";
 import { useLiveState } from "./transitionData";
 import {
+  type GroupRepoTransitionsFlag,
   IncompleteReviews,
   LookupProblem,
   randomGroupName,
   SourceCommits,
   takenNameError,
+  TransitionFlagStatus,
   unreadableOwners,
   useOwnerNames,
   useSourceSelection
 } from "./transitionFields";
-import { copyUnavailableReason, groupKey, type StagedGroup, type StagedGroupTransition } from "./transitionPlan";
+import {
+  copyUnavailableReason,
+  groupKey,
+  type OwnerKey,
+  type StagedGroup,
+  type StagedGroupTransition
+} from "./transitionPlan";
+
+const NO_OWNERS: OwnerKey[] = [];
 
 type Props = {
   /** The groups to combine: two or more, each with members. */
   selected: AssignmentGroupWithMembersAndMentor[];
   groups: AssignmentGroupWithMembersAndMentor[];
   assignment: Assignment;
-  transitionsEnabled: boolean;
+  transitionsFlag: GroupRepoTransitionsFlag;
   /** A staged merge to change. */
   editing?: StagedGroupTransition;
   onClose: () => void;
@@ -71,7 +81,7 @@ const asStaged = (group: AssignmentGroupWithMembersAndMentor): StagedGroup => ({
   memberIds: group.assignment_groups_members.map((m) => m.profile_id)
 });
 
-function MergeGroupsForm({ selected, groups, assignment, transitionsEnabled, editing, onClose }: Props) {
+function MergeGroupsForm({ selected, groups, assignment, transitionsFlag, editing, onClose }: Props) {
   const { addStagedTransition, stagedTransitions } = useGroupManagement();
   const names = useOwnerNames(groups);
   const [destination, setDestination] = useState(
@@ -84,10 +94,12 @@ function MergeGroupsForm({ selected, groups, assignment, transitionsEnabled, edi
   const target = selected.find((g) => String(g.id) === destination) ?? null;
   const sourceGroups = useMemo(() => selected.filter((g) => g !== target), [selected, target]);
   const sourceOwners = useMemo(() => sourceGroups.map((g) => groupKey(g.id)), [sourceGroups]);
+  const repoSupportsCopy = copyUnavailableReason(assignment.repo_mode, true) === null;
+  const flagReady = !repoSupportsCopy || transitionsFlag.status === "ready";
+  const unavailable = flagReady ? copyUnavailableReason(assignment.repo_mode, transitionsFlag.enabled === true) : null;
   // Of every selected group, so that another destination needs no new lookup.
-  const owners = useMemo(() => selected.map((g) => groupKey(g.id)), [selected]);
-  const unavailable = copyUnavailableReason(assignment.repo_mode, transitionsEnabled);
-  const { live, loading, failed, reload } = useLiveState(assignment, owners, unavailable === null);
+  const owners = useMemo(() => (flagReady ? selected.map((g) => groupKey(g.id)) : NO_OWNERS), [flagReady, selected]);
+  const { live, loading, failed, reload } = useLiveState(assignment, owners, flagReady && unavailable === null);
   const { sources, choose } = useSourceSelection(sourceOwners, live, editing?.sources);
 
   const wantsImport = unavailable === null && importing;
@@ -110,7 +122,7 @@ function MergeGroupsForm({ selected, groups, assignment, transitionsEnabled, edi
   const memberCount = selected.reduce((sum, g) => sum + g.assignment_groups_members.length, 0);
   const tooLarge = assignment.max_group_size !== null && memberCount > assignment.max_group_size;
   const reviewCount = sourceGroups.reduce((sum, g) => sum + (live?.incompleteReviews.get(g.id) ?? 0), 0);
-  const canStage = live !== null && nameError === null && unreadable.length === 0;
+  const canStage = flagReady && live !== null && nameError === null && unreadable.length === 0;
 
   const stage = () => {
     const movers = sourceGroups.flatMap((g) => g.assignment_groups_members.map((m) => m.profile_id));
@@ -159,9 +171,10 @@ function MergeGroupsForm({ selected, groups, assignment, transitionsEnabled, edi
           </Field.Root>
           {!target && (
             <Field.Root invalid={name !== "" && nameError !== null}>
-              <Field.Label>
-                Name of the new group or
+              <HStack justify="space-between" align="center" width="100%" gap={2}>
+                <Field.Label mb={0}>Name of the new group</Field.Label>
                 <Button
+                  type="button"
                   size="xs"
                   variant="subtle"
                   colorPalette="gray"
@@ -169,7 +182,7 @@ function MergeGroupsForm({ selected, groups, assignment, transitionsEnabled, edi
                 >
                   generate a random name
                 </Button>
-              </Field.Label>
+              </HStack>
               <ReportBlock>
                 <Input value={newName} onChange={(e) => setNewName(e.target.value)} />
               </ReportBlock>
@@ -187,15 +200,17 @@ function MergeGroupsForm({ selected, groups, assignment, transitionsEnabled, edi
             />
           )}
 
-          {loading && (
+          <TransitionFlagStatus flag={transitionsFlag} required={repoSupportsCopy} />
+
+          {flagReady && loading && (
             <HStack>
               <Spinner size="sm" />
               <Text fontSize="sm">Looking up repositories and submissions…</Text>
             </HStack>
           )}
-          <LookupProblem failed={failed} unreadable={unreadable} names={names} onRetry={reload} />
+          {flagReady && <LookupProblem failed={failed} unreadable={unreadable} names={names} onRetry={reload} />}
 
-          {live && (
+          {flagReady && live && (
             <>
               {target && live.owners.get(groupKey(target.id))?.activeSubmission && (
                 <Alert status="warning" title="The target group already has an active submission">

@@ -34,7 +34,20 @@ import {
 
 /** DETAIL of the errors of publish_assignment_group_transitions that an instructor can do something about here. */
 type Refusal = "stale_preview" | "busy" | "seed_in_progress" | "idempotency_conflict";
-type Problem = { kind: Refusal | "other"; message: string };
+type Problem = { kind: Refusal | "definite" | "unknown"; message: string };
+
+/**
+ * Postgres SQLSTATEs that guarantee the RPC transaction rolled back without committing.
+ * Uncertain-completion and connection/shutdown codes (e.g. 08007 transaction_resolution_unknown,
+ * 40003 statement_completion_unknown, 08xxx connection exceptions, 57xxx operator intervention)
+ * are intentionally excluded so the modal reconciles live state instead of claiming nothing was saved.
+ */
+const DEFINITE_REJECTION_SQLSTATE = /^(?:P0001|22[0-9A-Z]{3}|23[0-9A-Z]{3}|42[0-9A-Z]{3}|55P03|40001|40P01)$/;
+function isDefiniteDbRejection(error: unknown): boolean {
+  if (typeof error !== "object" || error === null || !("code" in error)) return false;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" && DEFINITE_REJECTION_SQLSTATE.test(code);
+}
 
 const REFUSALS: Record<Refusal, string> = {
   stale_preview:
@@ -214,6 +227,7 @@ export default function PublishTransitionsModal({
     } catch (e) {
       const detail = (e as { details?: unknown } | null)?.details;
       const refusal = typeof detail === "string" && detail in REFUSALS ? (detail as Refusal) : null;
+      const definiteRejection = refusal !== null || isDefiniteDbRejection(e);
       if (refusal) {
         setProblem({ kind: refusal, message: REFUSALS[refusal] });
       } else {
@@ -223,11 +237,21 @@ export default function PublishTransitionsModal({
           // The RPC's own refusals: of what was asked, of who asked, and of a name that was taken meanwhile.
           { expected: ["22023", "42501", "23505", "55P03"] }
         );
-        setProblem({ kind: "other", message: getUserFacingErrorMessage(e, { role: errorRole }) });
+        const userMessage = getUserFacingErrorMessage(e, { role: errorRole });
+        if (definiteRejection) {
+          setProblem({ kind: "definite", message: userMessage });
+        } else {
+          setProblem({
+            kind: "unknown",
+            message: `${userMessage} The outcome is unknown — your changes may have been saved. Check the updated group list before retrying.`
+          });
+        }
       }
-      if (refusal === "stale_preview") {
+      if (refusal === "stale_preview" || !definiteRejection) {
         await onRefresh(false);
         await load();
+      } else if (refusal === "idempotency_conflict") {
+        await onRefresh(false);
       }
     } finally {
       setPublishing(false);
@@ -270,8 +294,9 @@ export default function PublishTransitionsModal({
               <VStack align="stretch" gap={4}>
                 {problem && (
                   <Alert
-                    status={problem.kind === "other" ? "error" : "warning"}
-                    title="The changes were not published"
+                    status={problem.kind === "definite" || problem.kind === "unknown" ? "error" : "warning"}
+                    role="alert"
+                    title={problem.kind === "unknown" ? "Publish outcome is unknown" : "The changes were not published"}
                     endElement={
                       problem.kind === "idempotency_conflict" ? (
                         <Button size="xs" variant="outline" onClick={() => window.location.reload()}>
@@ -286,6 +311,7 @@ export default function PublishTransitionsModal({
                 {loadFailed ? (
                   <Alert
                     status="error"
+                    role="alert"
                     title="The current groups and repositories could not be loaded"
                     endElement={
                       <Button size="xs" variant="outline" onClick={() => void load()}>
@@ -305,6 +331,7 @@ export default function PublishTransitionsModal({
                     {hasIssues && (
                       <Alert
                         status="error"
+                        role="alert"
                         title="Some changes can't be published as they are staged"
                         endElement={
                           <Button size="xs" variant="outline" onClick={() => void load()}>
@@ -318,6 +345,7 @@ export default function PublishTransitionsModal({
                     {hasUnknownRecipients && (
                       <Alert
                         status="error"
+                        role="alert"
                         title="Cannot confirm recipients: one or more group members could not be identified. Reload the page and try again."
                         endElement={
                           <Button size="xs" variant="outline" onClick={() => window.location.reload()}>
@@ -358,7 +386,9 @@ export default function PublishTransitionsModal({
                 }
                 onClick={publish}
               >
-                {problem?.kind === "busy" || problem?.kind === "seed_in_progress" ? "Try again" : "Confirm and publish"}
+                {problem?.kind === "busy" || problem?.kind === "seed_in_progress" || problem?.kind === "unknown"
+                  ? "Try again"
+                  : "Confirm and publish"}
               </Button>
             </Dialog.Footer>
           </Dialog.Content>
@@ -388,7 +418,7 @@ function ChangedTargetConfirmation({
 }) {
   const list = (ids: string[]) => ids.map((id) => names.nameOf(profileKey(id))).join(", ");
   return (
-    <Alert status="warning" title="The members of the target group changed after you staged this">
+    <Alert status="warning" role="alert" title="The members of the target group changed after you staged this">
       <VStack align="flex-start" gap={2}>
         <ReportBlock as="div">
           <Text>
@@ -467,25 +497,33 @@ function TransitionSummaryView({
         )}
         {newRepositories > 0 && <Text>Repositories to create: {newRepositories}</Text>}
         {summary.copies.map((copy) => (
-          <Text key={copy.owner}>
-            {split ? "Copy from" : "Import from"} <ReportBlock>{names.nameOf(copy.owner)}</ReportBlock>:{" "}
-            {copy.selectionMode === "active_submission" ? "submitted commit" : "latest commit"}{" "}
-            <Code>{shortSha(copy.sha)}</Code>
-            {copy.branch === null ? (
-              ` to ${summary.copyTargets} ${summary.copyTargets === 1 ? "repository" : "repositories"}`
-            ) : (
-              <>
-                {" "}
-                to branch{" "}
-                <ReportBlock>
-                  <Code>{copy.branch}</Code>
-                </ReportBlock>
-                {copy.branch.endsWith(COPY_NUMBER) &&
-                  ", because an earlier import has the shorter name. The number is assigned when you publish"}
-              </>
+          <VStack key={copy.owner} align="stretch" gap={1}>
+            <Text>
+              {split ? "Copy from" : "Import from"} <ReportBlock>{names.nameOf(copy.owner)}</ReportBlock>:{" "}
+              {copy.selectionMode === "active_submission" ? "submitted commit" : "latest commit"}{" "}
+              <Code>{shortSha(copy.sha)}</Code>
+              {copy.branch === null ? (
+                ` to ${summary.copyTargets} ${summary.copyTargets === 1 ? "repository" : "repositories"}`
+              ) : (
+                <>
+                  {" "}
+                  to branch{" "}
+                  <ReportBlock>
+                    <Code>{copy.branch}</Code>
+                  </ReportBlock>
+                  {copy.branch.endsWith(COPY_NUMBER) &&
+                    ", because an earlier import has the shorter name. The number is assigned when you publish"}
+                </>
+              )}
+            </Text>
+            {copy.changedSinceStaged && (
+              <Alert status="warning" role="alert" title="Commit to copy changed since staging">
+                <ReportBlock>{names.nameOf(copy.owner)}</ReportBlock> now points to newer commit{" "}
+                <Code>{shortSha(copy.sha)}</Code> than the one you saw when you staged this. Review it before
+                publishing.
+              </Alert>
             )}
-            {copy.changedSinceStaged && ". This commit is newer than the one you saw when you staged this"}
-          </Text>
+          </VStack>
         ))}
         {summary.copies.length === 0 && issues.length === 0 && <Text>No repository contents are copied.</Text>}
         {summary.notCopied.length > 0 && (
@@ -508,7 +546,12 @@ function TransitionSummaryView({
             Repository left as it is: <ReportBlock>{list(staged.keepSoloProfiles)}</ReportBlock>
           </Text>
         )}
-        {summary.reviewsToCancel > 0 && <Text>Review assignments to cancel: {summary.reviewsToCancel}</Text>}
+        {staged.cancelIncompleteReviews && archived.length > 0 && (
+          <Text>
+            Incomplete review assignments to cancel: {summary.reviewsToCancel} as of this preview (all incomplete
+            reviews on archived source groups are cleared when you publish).
+          </Text>
+        )}
       </VStack>
     </Box>
   );

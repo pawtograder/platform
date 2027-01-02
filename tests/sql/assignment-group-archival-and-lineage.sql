@@ -534,11 +534,12 @@ select pg_temp.check('3k copying onto a group whose slug leaves no room for anot
 select pg_temp.check('3l or whose name predates the name rules', pg_temp.try(format(
   'select public.copy_groups_from_assignment(%s, %s, %s)', pg_temp.cls(), pg_temp.a('copy-src-3'), pg_temp.a('copy-old-name')), 'instr') = 'ok'
   and pg_temp.g('copy-old-name', '---') = pg_temp.fc('old-name') and pg_temp.membership('copy-old-name', 's2') is not null);
+select pg_temp.mk_assignment('copy-admin-dst', 'none', false);
 create temp table fx_admin_copy as select pg_temp.try(format('select public.copy_groups_from_assignment(%s, %s, %s)',
-  pg_temp.cls(), pg_temp.a('copy-src-3'), pg_temp.a('copy-old-name')), 'admin') as result;
+  pg_temp.cls(), pg_temp.a('copy-src-3'), pg_temp.a('copy-admin-dst')), 'admin') as result;
 select pg_temp.check('3m a platform administrator without a profile can copy, and is recorded', (select result = 'ok' from fx_admin_copy)
   and (select added_by is null and added_by_user_id = pg_temp.uid('admin') from public.assignment_groups_members
-        where id = pg_temp.membership('copy-old-name', 's2')));
+        where id = pg_temp.membership('copy-admin-dst', 's2')));
 select pg_temp.check('3n a student can''t', pg_temp.try(format('select public.copy_groups_from_assignment(%s, %s, %s)',
   pg_temp.cls(), pg_temp.a('copy-src-3'), pg_temp.a('copy-old-name')), 's1') like '42501:%');
 
@@ -1719,6 +1720,29 @@ create temp table fx_del_rel as select pg_temp.delete_rel() as result;
 select pg_temp.check('16g with those unreleased the assignment is deleted, though the archived group''s are still released',
   (select result = 'ok' from fx_del_rel) and not exists (select 1 from public.assignments where id = pg_temp.a('rel')),
   (select result from fx_del_rel));
+
+-- ============================================================================
+-- 17. PR #1572 review hardening: helper privilege gates & student-only moves
+-- ============================================================================
+select pg_temp.mk_assignment('sec-gate', 'none', false);
+insert into fx_l select 'sec-g1', pg_temp.mk_group('sec-gate', 'g1', 's1');
+insert into fx_l select 'sec-g2', pg_temp.mk_group('sec-gate', 'g2', 's3');
+insert into fx_r select 'sec-sub', pg_temp.mk_sub('sec-gate', pg_temp.l('sec-g1'));
+select pg_temp.check('17a unauthorized student cannot probe _submission_in_archived_group',
+  pg_temp.try(format('select public._submission_in_archived_group(%s)', pg_temp.r('sec-sub')), 's3') like '42501%'
+  and pg_temp.try('select public._submission_in_archived_group(999999999)', 's3') like '42501%');
+select pg_temp.check('17b unauthorized student cannot lock via _lock_submission_group_is_archived',
+  pg_temp.try(format('select public._lock_submission_group_is_archived(%s)', pg_temp.r('sec-sub')), 's3') like '42501%'
+  and pg_temp.try('select public._lock_submission_group_is_archived(999999999)', 's3') like '42501%');
+select pg_temp.check('17c unauthorized student cannot lock via _lock_assignment_groups_for_review_write',
+  pg_temp.try(format('select public._lock_assignment_groups_for_review_write(%s)', pg_temp.a('sec-gate')), 's3') like '42501%');
+select pg_temp.check('17d authorized member and grader can call archive helpers',
+  pg_temp.try(format('select public._submission_in_archived_group(%s)', pg_temp.r('sec-sub')), 's1') = 'ok'
+  and pg_temp.try(format('select public._lock_submission_group_is_archived(%s)', pg_temp.r('sec-sub')), 's1') = 'ok'
+  and pg_temp.try(format('select public._lock_assignment_groups_for_review_write(%s)', pg_temp.a('sec-gate')), 'grader2') = 'ok');
+select pg_temp.check('17e instructor_move_student_between_groups refuses non-student role',
+  pg_temp.try(format('select public.instructor_move_student_between_groups(%s, %s, %L, null, %s)',
+    pg_temp.cls(), pg_temp.a('sec-gate'), pg_temp.priv('grader2'), pg_temp.l('sec-g1')), 'instr') like '22023%');
 
 \o
 select case when ok then 'PASS' else 'FAIL' end as result, name, coalesce(detail, '') as detail

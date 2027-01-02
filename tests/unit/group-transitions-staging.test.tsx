@@ -22,7 +22,11 @@ import {
 } from "@/app/course/[course_id]/manage/assignments/[assignment_id]/groups/seedJobStatus";
 import SplitGroupModal from "@/app/course/[course_id]/manage/assignments/[assignment_id]/groups/splitGroupModal";
 import { StagingConflictDialog } from "@/app/course/[course_id]/manage/assignments/[assignment_id]/groups/stagingConflictDialog";
-import { useCanTransitionGroups } from "@/app/course/[course_id]/manage/assignments/[assignment_id]/groups/transitionFields";
+import {
+  type GroupRepoTransitionsFlag,
+  useCanTransitionGroups,
+  useGroupRepoTransitionsEnabled
+} from "@/app/course/[course_id]/manage/assignments/[assignment_id]/groups/transitionFields";
 import {
   allocateImportBranches,
   buildRequest,
@@ -575,6 +579,11 @@ const group = (id: number, name: string, ids: string[]) =>
   }) as unknown as AssignmentGroupWithMembersAndMentor;
 const RED = group(1, "red", ["ada", "bo"]);
 const BLUE = group(2, "blue", ["cy", "di"]);
+const readyFlag = (enabled: boolean): GroupRepoTransitionsFlag => ({
+  status: "ready",
+  enabled,
+  retry: jest.fn()
+});
 
 describe("Split Group", () => {
   const open = (assignment: Partial<Assignment> = {}, transitionsEnabled = true) =>
@@ -583,7 +592,7 @@ describe("Split Group", () => {
         group={RED}
         groups={[RED, BLUE]}
         assignment={{ ...ASSIGNMENT, ...assignment } as Assignment}
-        transitionsEnabled={transitionsEnabled}
+        transitionsFlag={readyFlag(transitionsEnabled)}
         onClose={jest.fn()}
       />
     );
@@ -698,7 +707,7 @@ describe("Merge Groups", () => {
         selected={[RED, BLUE]}
         groups={[RED, BLUE]}
         assignment={{ ...ASSIGNMENT, ...assignment } as Assignment}
-        transitionsEnabled={transitionsEnabled}
+        transitionsFlag={readyFlag(transitionsEnabled)}
         onClose={jest.fn()}
       />
     );
@@ -755,7 +764,7 @@ describe("Create New Group", () => {
       <CreateNewGroup
         groups={[BLUE]}
         assignment={{ ...ASSIGNMENT, ...assignment } as Assignment}
-        transitionsEnabled={transitionsEnabled}
+        transitionsFlag={readyFlag(transitionsEnabled)}
       />
     );
     await userEvent.click(screen.getByRole("button", { name: "Create New Group" }));
@@ -1042,6 +1051,199 @@ describe("Publish", () => {
     expect(context.stagedTransitions[0].sourceGroups[0].name).toBe("green");
     expect(await screen.findByTestId("transition-summary")).toHaveTextContent("Split green");
   });
+
+  it("reports an unknown outcome and refreshes when the publish response is lost without a Postgres SQLSTATE", async () => {
+    mockRpc.mockResolvedValue({
+      data: null,
+      error: { code: "", message: "TypeError: Failed to fetch", details: "stack" }
+    });
+    const { onRefresh } = open();
+    await confirm();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/unknown/i);
+    expect(alert).toHaveTextContent(/may have been saved/i);
+    expect(screen.queryByText("The changes were not published")).not.toBeInTheDocument();
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledWith(false));
+    await waitFor(() => expect(mockLoadLiveState).toHaveBeenCalledTimes(2));
+  });
+
+  it("reports 'The changes were not published' on a definite Postgres SQLSTATE rejection", async () => {
+    mockRpc.mockResolvedValue({
+      data: null,
+      error: { code: "23514", message: "Group size exceeded" }
+    });
+    const { onRefresh } = open();
+    await confirm();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("The changes were not published");
+    expect(alert).not.toHaveTextContent(/unknown/i);
+    expect(onRefresh).not.toHaveBeenCalled();
+  });
+
+  it.each(["08007", "40003"])(
+    "treats uncertain-completion SQLSTATE %s as an unknown outcome and reconciles live state",
+    async (sqlstate) => {
+      mockRpc.mockResolvedValue({
+        data: null,
+        error: { code: sqlstate, message: `Postgres error ${sqlstate}` }
+      });
+      const { onRefresh } = open();
+      await confirm();
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(/unknown/i);
+      expect(alert).toHaveTextContent(/may have been saved/i);
+      expect(screen.queryByText("The changes were not published")).not.toBeInTheDocument();
+      await waitFor(() => expect(onRefresh).toHaveBeenCalledWith(false));
+      await waitFor(() => expect(mockLoadLiveState).toHaveBeenCalledTimes(2));
+    }
+  );
+
+  it("announces post-reload issues via an accessible alert after a stale preview reload", async () => {
+    mockRpc.mockResolvedValue({ data: null, error: { code: "P0001", details: "stale_preview", message: "stale" } });
+    const base = live();
+    const changed = {
+      ...base,
+      groups: new Map(base.groups).set(1, { name: "red", isArchived: false, memberIds: ["ada"] })
+    };
+    mockLoadLiveState.mockResolvedValueOnce(live()).mockResolvedValueOnce(changed);
+    open();
+    await confirm();
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts.some((el) => /Some changes can't be published as they are staged/.test(el.textContent ?? ""))).toBe(
+      true
+    );
+  });
+
+  it("clarifies that the cancelled-review count is as-of preview and all incomplete reviews are cleared at commit", async () => {
+    mockLoadLiveState.mockResolvedValue(live({}, { incompleteReviews: new Map([[1, 2]]) }));
+    const onRefresh = jest.fn().mockResolvedValue(undefined);
+    function WhenStaged() {
+      const { stagedTransitions } = useGroupManagement();
+      return stagedTransitions.length > 0 ? (
+        <PublishTransitionsModal assignment={ASSIGNMENT} names={names} onRefresh={onRefresh} onClose={jest.fn()} />
+      ) : null;
+    }
+    show(<WhenStaged />);
+    act(() => context.addStagedTransition(splitDraft({ cancelIncompleteReviews: true })));
+    const summary = await screen.findByTestId("transition-summary");
+    expect(summary).toHaveTextContent(/2.*as of this preview/i);
+    expect(summary).toHaveTextContent(/all incomplete reviews on archived source groups are cleared/i);
+  });
+
+  it("renders a prominent warning alert when the commit to copy changed since staging", async () => {
+    const onRefresh = jest.fn().mockResolvedValue(undefined);
+    function WhenStaged() {
+      const { stagedTransitions } = useGroupManagement();
+      return stagedTransitions.length > 0 ? (
+        <PublishTransitionsModal assignment={ASSIGNMENT} names={names} onRefresh={onRefresh} onClose={jest.fn()} />
+      ) : null;
+    }
+    show(<WhenStaged />);
+    act(() =>
+      context.addStagedTransition(
+        splitDraft({
+          sources: [{ owner: "group:1", selectionMode: "active_submission", sha: sha("1") }]
+        })
+      )
+    );
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/Commit to copy changed since staging/i);
+    expect(alert).toHaveTextContent(sha("a").slice(0, 7));
+  });
+});
+
+describe("group repo transitions flag gating and a11y", () => {
+  it("reports loading while pending, error with retry on failure, and ready once resolved", async () => {
+    let settle!: (result: { data: boolean | null; error: { message: string } | null }) => void;
+    mockRpc.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          settle = resolve;
+        })
+    );
+    const { result } = renderHook(() => useGroupRepoTransitionsEnabled(1));
+    expect(result.current).toMatchObject({ status: "loading", enabled: null });
+
+    await act(async () => settle({ data: null, error: { message: "offline" } }));
+    await waitFor(() => expect(result.current).toMatchObject({ status: "error", enabled: null }));
+
+    mockRpc.mockResolvedValueOnce({ data: true, error: null });
+    act(() => result.current.retry());
+    expect(result.current).toMatchObject({ status: "loading", enabled: null });
+    await waitFor(() => expect(result.current).toMatchObject({ status: "ready", enabled: true }));
+  });
+
+  it("blocks staging in SplitGroupModal while the copy flag is loading or errored", async () => {
+    const retry = jest.fn();
+    const { unmount } = show(
+      <SplitGroupModal
+        group={RED}
+        groups={[RED, BLUE]}
+        assignment={ASSIGNMENT}
+        transitionsFlag={{ status: "loading", enabled: null, retry }}
+        onClose={jest.fn()}
+      />
+    );
+    expect(screen.getByRole("button", { name: "Stage split" })).toBeDisabled();
+    expect(screen.queryByText(/turned off on this Pawtograder site/)).not.toBeInTheDocument();
+    unmount();
+
+    show(
+      <SplitGroupModal
+        group={RED}
+        groups={[RED, BLUE]}
+        assignment={ASSIGNMENT}
+        transitionsFlag={{ status: "error", enabled: null, retry }}
+        onClose={jest.fn()}
+      />
+    );
+    expect(screen.getByRole("button", { name: "Stage split" })).toBeDisabled();
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Could not check whether repository copying is enabled/);
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(retry).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks staging in MergeGroupsModal while the copy flag is loading or errored, and keeps random-name button outside label", async () => {
+    const retry = jest.fn();
+    const { unmount } = show(
+      <MergeGroupsModal
+        selected={[RED, BLUE]}
+        groups={[RED, BLUE]}
+        assignment={ASSIGNMENT}
+        transitionsFlag={{ status: "error", enabled: null, retry }}
+        onClose={jest.fn()}
+      />
+    );
+    expect(screen.getByRole("button", { name: "Stage merge" })).toBeDisabled();
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Could not check whether repository copying is enabled/);
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(retry).toHaveBeenCalledTimes(1);
+
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Merge into" }), "new");
+    const randomBtn = screen.getByRole("button", { name: /generate a random name/i });
+    expect(randomBtn.closest("label")).toBeNull();
+    expect(screen.getByLabelText(/Name of the new group/i)).toBe(screen.getByRole("textbox"));
+    unmount();
+  });
+
+  it("blocks saving in CreateNewGroup when students are selected while the copy flag is loading or errored", async () => {
+    const retry = jest.fn();
+    show(
+      <CreateNewGroup
+        groups={[BLUE]}
+        assignment={ASSIGNMENT}
+        transitionsFlag={{ status: "error", enabled: null, retry }}
+      />
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Create New Group" }));
+    await userEvent.type(await screen.findByRole("textbox"), "merged-team");
+    await userEvent.click(screen.getByRole("combobox"));
+    await userEvent.click(await screen.findByRole("option", { name: "ADA" }));
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Could not check whether repository copying is enabled/);
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(retry).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("the status of a copy", () => {
@@ -1271,7 +1473,7 @@ describe("student names in bug reports", () => {
   });
 
   it("keeps the students to choose from out, and those who are chosen", async () => {
-    show(<CreateNewGroup groups={[BLUE]} assignment={ASSIGNMENT} transitionsEnabled={false} />);
+    show(<CreateNewGroup groups={[BLUE]} assignment={ASSIGNMENT} transitionsFlag={readyFlag(false)} />);
     await userEvent.click(screen.getByRole("button", { name: "Create New Group" }));
     await userEvent.click(await screen.findByRole("combobox"));
     for (const name of ["ADA", "BO"]) blocked(name);

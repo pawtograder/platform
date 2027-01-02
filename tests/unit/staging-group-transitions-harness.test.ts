@@ -21,7 +21,13 @@ import {
   type ClassGuardInput
 } from "@/tests/e2e/staging-group-transitions/config";
 import { runCleanup, teardown, type TeardownDeps } from "@/tests/e2e/staging-group-transitions/cleanup";
-import { gitEnvironment, StudentGit, type Student } from "@/tests/e2e/staging-group-transitions/helpers";
+import {
+  gitEnvironment,
+  passDueDate,
+  StudentGit,
+  type Run,
+  type Student
+} from "@/tests/e2e/staging-group-transitions/helpers";
 import {
   assertDeletableRepo,
   bindRemoteIdentity,
@@ -1121,6 +1127,47 @@ describe("git as a student", () => {
     await expect(git.clone("org/hidden-token")).rejects.toThrow(
       expect.objectContaining({ message: expect.not.stringContaining("hidden-token") })
     );
+  });
+
+  it("passDueDate polls until the remote clock is strictly past the recorded due_date", async () => {
+    let writtenDueDate = "";
+    let polls = 0;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = jest.fn(async () => {
+      polls++;
+      const dueMs = Date.parse(writtenDueDate);
+      // First poll reports a lagging server clock still behind due_date; second poll is past due_date + 1 s.
+      const serverDate = new Date(polls === 1 ? dueMs - 1_000 : dueMs + 3_000).toUTCString();
+      return new Response(JSON.stringify([{ due_date: writtenDueDate }]), {
+        status: 200,
+        headers: { "Content-Type": "application/json", Date: serverDate }
+      });
+    }) as typeof fetch;
+    try {
+      const db = {
+        from: () => ({
+          update: (values: { due_date: string }) => {
+            writtenDueDate = values.due_date;
+            return {
+              eq: () => ({
+                select: () => ({
+                  single: () => Promise.resolve({ data: { id: 99 }, error: null })
+                })
+              })
+            };
+          }
+        })
+      };
+      const fakeRun = {
+        config: { apiUrl: "https://api.staging.pawtograder.net", secrets: { serviceRoleKey: "srk" } },
+        db
+      } as unknown as Run;
+      await passDueDate(fakeRun, { id: 99, slug: "hw1", handoutRepo: "org/h", graderRepo: null });
+      expect(polls).toBe(2);
+      expect(Number.isFinite(Date.parse(writtenDueDate))).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });
 

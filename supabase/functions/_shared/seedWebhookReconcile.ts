@@ -316,19 +316,24 @@ export async function sweepSeedPullRequests(
     try {
       // To the end of the list before anything can fail, so that one pull request can't keep the others from their
       // turn. Only from the value that was listed, so that two workers don't check the same one.
+      // High #6: also claim unmerged-closed ('failed') seed PRs surfaced by the listing so a reopened-and-merged PR
+      // resumes grading automatically.
       const { data: claimed, error: claimError } = await adminSupabase
         .from("repository_seed_jobs")
         .update({ updated_at: new Date().toISOString() })
         .eq("id", row.seed_job_id)
-        .eq("status", "pr_opened")
+        .in("status", ["pr_opened", "failed"])
         .eq("updated_at", row.updated_at)
-        .select("id");
+        .select("id, status");
       if (claimError) throw claimError;
-      if ((claimed ?? []).length === 0) continue;
+      const claimedRow = (claimed ?? [])[0] as { id: number; status?: string } | undefined;
+      if (!claimedRow) continue;
       if (await deps.isPaused?.(row.repository.split("/")[0])) continue;
       counts.checked++;
       const pr = await deps.getPullRequest(row.repository, row.pr_number);
       if (pr.state === "open") continue;
+      // An already-failed (unmerged-closed) job only needs reconciliation if the PR was later merged.
+      if (claimedRow.status === "failed" && !pr.merged) continue;
       const target = { repositoryId: row.target_repository_id, repository: row.repository };
       const result = await reconcileSeedPullRequest(adminSupabase, target, pr, deps);
       if (result.outcome === "reconciled") counts.reconciled++;

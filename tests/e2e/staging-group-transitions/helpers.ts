@@ -410,17 +410,33 @@ export async function release(run: Run, assignment: LiveAssignment): Promise<voi
 
 /** Makes the assignment past due as of now: every commit so far was in time. */
 export async function passDueDate(run: Run, assignment: LiveAssignment): Promise<void> {
+  const dueDate = new Date(Date.now() - 2_000).toISOString();
   await must(
     "pass the due date",
-    run.db
-      .from("assignments")
-      .update({ due_date: new Date(Date.now() - 2_000).toISOString() })
-      .eq("id", assignment.id)
-      .select("id")
-      .single()
+    run.db.from("assignments").update({ due_date: dueDate }).eq("id", assignment.id).select("id").single()
   );
-  // The next push has to be late on a clock that may not agree with this one.
-  await delay(5_000);
+  // Wait until the remote server's clock is strictly past the recorded due date, rather than sleeping a fixed delay.
+  const dueMs = Date.parse(dueDate);
+  await until(
+    `assignment ${assignment.id} to be past its due date`,
+    async () => {
+      const response = await fetch(`${run.config.apiUrl}/rest/v1/assignments?id=eq.${assignment.id}&select=due_date`, {
+        headers: {
+          apikey: run.config.secrets.serviceRoleKey,
+          Authorization: `Bearer ${run.config.secrets.serviceRoleKey}`
+        },
+        signal: AbortSignal.timeout(10_000)
+      });
+      if (!response.ok) return null;
+      const rows = (await response.json()) as Array<{ due_date?: string | null }>;
+      const recordedMs = rows[0]?.due_date ? Date.parse(rows[0].due_date) : Number.NaN;
+      const serverDateHeader = response.headers.get("date");
+      const serverNowMs = serverDateHeader ? Date.parse(serverDateHeader) : Date.now();
+      if (!Number.isFinite(recordedMs) || !Number.isFinite(serverNowMs)) return null;
+      return serverNowMs > Math.max(dueMs, recordedMs) + 1_000 ? true : null;
+    },
+    { timeoutMs: 30_000, intervalMs: 500 }
+  );
 }
 
 /** A group made directly in the database, for a scenario that starts from one. */

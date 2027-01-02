@@ -335,6 +335,16 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/** Waits for `promise`, or stops waiting after `ms` and cancels the timer as soon as `promise` settles. */
+async function waitUpTo(promise: Promise<unknown>, ms: number): Promise<void> {
+  const cancel = new AbortController();
+  try {
+    await Promise.race([promise, sleep(ms, cancel.signal)]);
+  } finally {
+    cancel.abort();
+  }
+}
+
 export class HandoutSyncWorker {
   readonly #config: WorkerConfig;
   readonly #admin: SupabaseClient<Database>;
@@ -531,7 +541,7 @@ export class HandoutSyncWorker {
     }
     await this.#drain();
     // At most one pull request is still being recorded. If that takes longer, the next sweep does it.
-    await Promise.race([sweeping, sleep(this.#config.rpcTimeoutMs)]);
+    await waitUpTo(sweeping, this.#config.rpcTimeoutMs);
   }
 
   /** Runs until SIGTERM. Never throws, and nothing in it can hold up the poll loop or `/healthz`. */
@@ -940,10 +950,7 @@ export class HandoutSyncWorker {
     const running = [...this.#jobs.values()];
     this.#log({ msg: "draining", in_flight: running.length, grace_s: this.#config.shutdownGraceSeconds });
     if (running.length > 0) {
-      await Promise.race([
-        Promise.all(running.map((j) => j.released)),
-        sleep(this.#config.shutdownGraceSeconds * 1000)
-      ]);
+      await waitUpTo(Promise.all(running.map((j) => j.released)), this.#config.shutdownGraceSeconds * 1000);
     }
     const left = [...this.#jobs.values()];
     for (const job of left) {
@@ -953,7 +960,7 @@ export class HandoutSyncWorker {
       job.abort("shutdown");
     }
     if (left.length > 0) {
-      await Promise.race([Promise.all(left.map((j) => j.settled)), sleep(SHUTDOWN_ABORT_SETTLE_MS)]);
+      await waitUpTo(Promise.all(left.map((j) => j.settled)), SHUTDOWN_ABORT_SETTLE_MS);
     }
     this.#log({ msg: "drained", aborted: left.length });
   }

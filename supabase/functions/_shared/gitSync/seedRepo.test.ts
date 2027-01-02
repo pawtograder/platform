@@ -59,6 +59,7 @@ class Lab {
   prs: SeedPullRequest[] = [];
   opened: Array<{ head: string; base: string }> = [];
   crashAfter: SeedStep | null = null;
+  onStep: ((step: SeedStep) => void | Promise<void>) | null = null;
   leaseHeld = true;
   confirm: () => Promise<void> = () => Promise.resolve();
   recipients: () => Promise<void> = () => Promise.resolve();
@@ -154,8 +155,9 @@ class Lab {
           git: {
             onSpawn: (argv) => assert(!argv.some((a) => a.startsWith("--depth")), "seeding never fetches shallow")
           },
-          afterStep: (step) => {
+          afterStep: async (step) => {
             this.events.push(step);
+            if (this.onStep) await this.onStep(step);
             if (step === this.crashAfter) throw new Error(`crash after ${step}`);
           }
         }
@@ -1349,3 +1351,126 @@ gitTest("invalid input is fatal", {}, async (l) => {
   const e = await assertRejects(() => l.run(), InvalidSyncInputError);
   assertEquals(isFatalSeedError(e), true);
 });
+
+// ---------------------------------------------------------------------------------------------
+// PR #1572 review regressions (High #4, High #5, Medium #14)
+// ---------------------------------------------------------------------------------------------
+
+gitTest("seed_main: a default branch switch during collaborator sync diverges before pushing", {}, async (l) => {
+  l.confirm = async () => {
+    await l.target.setRef("refs/heads/trunk", l.shas.T);
+    await l.target.git(["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+  };
+  const out = await l.run();
+  assertEquals([out.status, out.resultSha, out.needsHandoutSync], ["target_diverged", undefined, false]);
+  assertEquals(l.metadata, []);
+  assertEquals(await l.target.ref("refs/heads/main"), l.shas.T, "old default branch was not pushed to");
+  assertEquals(await l.target.ref("refs/heads/trunk"), l.shas.T, "new default branch was not pushed to");
+});
+
+gitTest("seed_main: a default branch switch right after push diverges without recording metadata", {}, async (l) => {
+  l.onStep = async (step) => {
+    if (step !== "push") return;
+    await l.target.setRef("refs/heads/trunk", l.shas.T);
+    await l.target.git(["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+  };
+  const out = await l.run();
+  assertEquals([out.status, out.resultSha, out.needsHandoutSync], ["target_diverged", undefined, false]);
+  assertEquals(l.metadata, []);
+});
+
+gitTest("seed_main: a default branch reset right after push diverges without recording metadata", {}, async (l) => {
+  l.onStep = async (step) => {
+    if (step !== "push") return;
+    await l.target.setRef("refs/heads/main", l.shas.T);
+  };
+  const out = await l.run();
+  assertEquals([out.status, out.resultSha, out.needsHandoutSync], ["target_diverged", undefined, false]);
+  assertEquals(l.metadata, []);
+});
+
+gitTest(
+  "fork: a target fast-forwarded to a newer handout outside Pawtograder merges instead of reverting",
+  { fork: true, sourceAt: 1, targetAt: 1 },
+  async (l) => {
+    // Both DB rows still record H1, while the target fork was fast-forwarded to H2 externally.
+    await l.target.git(["fetch", "-q", l.handout.gitDir, `${l.h[2]}:refs/heads/main`]);
+    l.job.expected_target_sha = l.h[2];
+    const out = await l.run();
+    assertEquals(out.status, "completed", out.error);
+    assertEquals(await l.target.show(out.resultSha!, "README.md"), "v2\n");
+    assertEquals(await l.target.show(out.resultSha!, "main.py"), lines([1, "handout fix"], [12, "student work"]));
+    assertEquals(l.job.effective_handout_sha, l.h[2]);
+    assertEquals(l.metadata, [{ syncedRepoSha: out.resultSha!, handoutSha: l.h[2], desiredHandoutSha: l.h[2] }]);
+    assertEquals(out.needsHandoutSync, false);
+  }
+);
+
+gitTest(
+  "fork: a target fast-forwarded to a newer handout outside Pawtograder fails closed on conflict",
+  { fork: true, sourceAt: 1, targetAt: 1, sourceWork: CLASHING },
+  async (l) => {
+    await l.target.git(["fetch", "-q", l.handout.gitDir, `${l.h[2]}:refs/heads/main`]);
+    l.job.expected_target_sha = l.h[2];
+    const out = await l.run();
+    assertEquals(out.status, "handout_conflict");
+    assertEquals(await l.main(), l.h[2]);
+    assertEquals(l.metadata, []);
+  }
+);
+
+gitTest(
+  "fork: a target with solo work on top of an outside handout update merges instead of reverting",
+  { fork: true, sourceAt: 1, targetAt: 1 },
+  async (l) => {
+    await l.target.git(["fetch", "-q", l.handout.gitDir, `${l.h[2]}:refs/heads/main`]);
+    const solo = await l.target.commitOn("main", { ...V2, "solo.py": "1\n" }, { message: "solo\n" });
+    l.job.expected_target_sha = solo;
+    const out = await l.run();
+    assertEquals(out.status, "completed", out.error);
+    assertEquals(await l.target.show(out.resultSha!, "README.md"), "v2\n");
+    assertEquals(await l.target.show(out.resultSha!, "main.py"), lines([1, "handout fix"], [12, "student work"]));
+    assertEquals(l.job.effective_handout_sha, l.h[2]);
+  }
+);
+
+gitTest(
+  "crash after push: retry succeeds without fetching the source repo when source is unavailable",
+  {},
+  async (l) => {
+    await l.crash("push");
+    const planned = l.job.planned_result_sha!;
+    l.beforeSource = () => Promise.reject(new Error("source repository is unavailable"));
+    const out = await l.run();
+    assertEquals([out.status, out.resultSha, await l.main()], ["completed", planned, planned]);
+    assertEquals(l.metadata.length, 1);
+  }
+);
+
+gitTest(
+  "protected: retry after PR merged succeeds without fetching the source repo when source is unavailable",
+  {},
+  async (l) => {
+    await l.protect();
+    await l.run();
+    const merge = await l.target.commit(WORK, { parents: [l.shas.T, l.job.planned_result_sha!] });
+    await l.target.setRef("refs/heads/main", merge);
+    l.prs = [{ ...l.prs[0], state: "closed", merged: true, mergeCommitSha: merge }];
+    l.beforeSource = () => Promise.reject(new Error("source repository is unavailable"));
+    const out = await l.run();
+    assertEquals([out.status, out.resultSha, out.pullRequest?.number], ["completed", merge, 5]);
+    assertEquals(l.metadata[0].syncedRepoSha, merge);
+  }
+);
+
+gitTest(
+  "import: crash after push succeeds without fetching the source repo when source is unavailable",
+  IMPORT,
+  async (l) => {
+    await l.crash("push");
+    const planned = l.job.planned_result_sha!;
+    l.beforeSource = () => Promise.reject(new Error("source repository is unavailable"));
+    const out = await l.run();
+    assertEquals([out.status, out.resultSha, await l.target.ref(BRANCH)], ["completed", planned, planned]);
+  }
+);

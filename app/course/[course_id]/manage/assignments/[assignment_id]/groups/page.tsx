@@ -389,7 +389,7 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
 
   // Splits, merges and retries of a copy are for instructors and admins, whatever capabilities others have.
   const canTransition = useCanTransitionGroups();
-  const transitionsEnabled = useGroupRepoTransitionsEnabled(course_id);
+  const transitionsFlag = useGroupRepoTransitionsEnabled(course_id);
   const {
     transitions,
     jobs,
@@ -789,7 +789,7 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
           group={dialog.group}
           groups={groupsData}
           assignment={assignment}
-          transitionsEnabled={transitionsEnabled}
+          transitionsFlag={transitionsFlag}
           editing={dialog.editing}
           onClose={closeDialog}
         />
@@ -799,7 +799,7 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
           selected={dialog.selected}
           groups={groupsData}
           assignment={assignment}
-          transitionsEnabled={transitionsEnabled}
+          transitionsFlag={transitionsFlag}
           editing={dialog.editing}
           onClose={closeDialog}
         />
@@ -846,7 +846,7 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
                 Options
               </Heading>
               <Flex gap="10px" flexDir={"row"} wrap={"wrap"}>
-                <CreateNewGroup groups={groupsData} assignment={assignment} transitionsEnabled={transitionsEnabled} />
+                <CreateNewGroup groups={groupsData} assignment={assignment} transitionsFlag={transitionsFlag} />
                 <BulkAssignGroup groups={groupsData} assignment={assignment} />
                 <BulkModifyGroup
                   groups={groupsData}

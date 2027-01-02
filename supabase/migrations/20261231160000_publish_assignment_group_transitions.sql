@@ -792,7 +792,7 @@ BEGIN
   -- second sees the first one's transitions.
   PERFORM public._limit_transition_lock_wait(p_deadline);
   SELECT a.group_config::text AS group_config, a.repo_mode::text AS repo_mode, a.submission_mode::text AS submission_mode,
-         a.git_provider, a.release_date
+         a.git_provider, a.release_date, a.autograder_points
   INTO v_assignment
   FROM public.assignments a WHERE a.id = p_assignment_id AND a.class_id = p_class_id FOR SHARE;
   IF NOT FOUND THEN
@@ -1076,6 +1076,55 @@ BEGIN
     FROM jsonb_array_elements(v_plan) p, jsonb_array_elements_text(p->'target_member_ids') m
   ) j
   ORDER BY j.group_id, j.profile_id;
+
+  -- Students merged into an existing group that already has a graded active submission inherit its score
+  -- on the leaderboard (the target submission's is_active did not change, so the submission trigger did not fire).
+  IF cardinality(v_target_group_ids) > 0 THEN
+    INSERT INTO public.assignment_leaderboard (
+      assignment_id,
+      class_id,
+      public_profile_id,
+      autograder_score,
+      max_score,
+      submission_id,
+      updated_at
+    )
+    SELECT
+      p_assignment_id,
+      p_class_id,
+      ur.public_profile_id,
+      gr.score,
+      COALESCE(NULLIF(gr.max_score, 0), NULLIF(v_assignment.autograder_points, 0), 100),
+      s.id,
+      now()
+    FROM (
+      SELECT DISTINCT (p->>'target_group_id')::bigint AS group_id, m::uuid AS profile_id
+      FROM jsonb_array_elements(v_plan) p,
+           jsonb_array_elements_text(p->'target_member_ids') m
+      WHERE p->>'target_group_id' IS NOT NULL
+    ) moved
+    JOIN public.user_roles ur
+      ON ur.private_profile_id = moved.profile_id
+     AND ur.class_id = p_class_id
+    JOIN public.submissions s
+      ON s.assignment_id = p_assignment_id
+     AND s.assignment_group_id = moved.group_id
+     AND s.is_active = true
+    JOIN LATERAL (
+      SELECT g.score, g.max_score
+      FROM public.grader_results g
+      WHERE g.submission_id = s.id
+        AND g.rerun_for_submission_id IS NULL
+      ORDER BY g.id DESC
+      LIMIT 1
+    ) gr ON true
+    ON CONFLICT (assignment_id, public_profile_id)
+    DO UPDATE SET
+      autograder_score = EXCLUDED.autograder_score,
+      max_score = EXCLUDED.max_score,
+      submission_id = EXCLUDED.submission_id,
+      updated_at = now();
+  END IF;
 
   -- 8. Lineage, copies, reviews and archiving
   FOR t IN SELECT * FROM jsonb_array_elements(v_plan) LOOP

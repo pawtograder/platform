@@ -938,6 +938,79 @@ from (values
 ) v(label, set_sql, more, expected) cross join lateral pg_temp.try_retries(v.set_sql, v.more) r(out);
 
 -- ---------------------------------------------------------------------------------------------
+-- 16. Review follow-ups: partial split self-review preservation (High #1) & merge leaderboard sync (Low)
+-- ---------------------------------------------------------------------------------------------
+-- High #1: A (s1) and B (s2) have self-reviews on Red's S1; A completes theirs. A splits off, B stays on Red.
+-- When B's S2 becomes active, A's completed self-review MUST remain on S1 untouched, while B's moves to S2.
+select pg_temp.mk_a('sr-split');
+select pg_temp.mk_group('sr-split', 'red', 's1', 's2');
+insert into fx_s select 'sr-s1', pg_temp.submit('sr-split', 'red', 'sr-s1');
+create temp table fx_sr_rubric(id bigint);
+insert into fx_sr_rubric
+  select id from public.rubrics where assignment_id = pg_temp.a('sr-split') and review_round = 'self-review' limit 1;
+with r as (
+  insert into public.rubrics (assignment_id, class_id, name, review_round)
+  select pg_temp.a('sr-split'), pg_temp.cls(), 'Self Review', 'self-review'
+  where not exists (select 1 from fx_sr_rubric)
+  returning id
+)
+insert into fx_sr_rubric select id from r;
+create temp table fx_sr_rev(id bigint);
+insert into public.submission_reviews (submission_id, rubric_id, class_id, name, total_score, total_autograde_score, tweak)
+select (select id from fx_s where name = 'sr-s1'), id, pg_temp.cls(), 'Self Review', 0, 0, 0 from fx_sr_rubric
+on conflict (submission_id, rubric_id) do nothing;
+insert into fx_sr_rev
+select sr.id from public.submission_reviews sr
+where sr.submission_id = (select id from fx_s where name = 'sr-s1')
+  and sr.rubric_id = (select id from fx_sr_rubric);
+create temp table fx_sr_ra(who text, id bigint);
+with a as (
+  insert into public.review_assignments (class_id, assignment_id, submission_id, submission_review_id, rubric_id, assignee_profile_id, due_date, completed_at, completed_by)
+  values (pg_temp.cls(), pg_temp.a('sr-split'), (select id from fx_s where name = 'sr-s1'), (select id from fx_sr_rev), (select id from fx_sr_rubric), pg_temp.priv('s1'), now() + interval '1 day', now() - interval '1 hour', pg_temp.priv('s1'))
+  returning id
+)
+insert into fx_sr_ra select 's1', id from a;
+with b as (
+  insert into public.review_assignments (class_id, assignment_id, submission_id, submission_review_id, rubric_id, assignee_profile_id, due_date)
+  values (pg_temp.cls(), pg_temp.a('sr-split'), (select id from fx_s where name = 'sr-s1'), (select id from fx_sr_rev), (select id from fx_sr_rubric), pg_temp.priv('s2'), now() + interval '1 day')
+  returning id
+)
+insert into fx_sr_ra select 's2', id from b;
+-- Partial split: s1 moves to new group 'blue', s2 stays on 'red' (surviving source group).
+select pg_temp.keep('sr-split', 'sr-split', jsonb_build_array(pg_temp.t('sr-split', '{"type": "split_to_groups", "from": ["red"], "new": {"blue": ["s1"]}, "stay": ["s2"], "seed": false}')));
+-- Surviving group 'red' (now only s2) submits S2, deactivating S1.
+insert into fx_s select 'sr-s2', pg_temp.submit('sr-split', 'red', 'sr-s2');
+set constraints all immediate;
+set constraints all deferred;
+select pg_temp.check('16a partial split keeps departed student''s completed self-review on S1',
+  (select submission_id = (select id from fx_s where name = 'sr-s1') and completed_at is not null and completed_by = pg_temp.priv('s1')
+   from public.review_assignments where id = (select id from fx_sr_ra where who = 's1')),
+  (select concat_ws('|', submission_id, completed_at is not null, completed_by) from public.review_assignments where id = (select id from fx_sr_ra where who = 's1')));
+select pg_temp.check('16b partial split moves remaining member''s self-review to S2',
+  (select submission_id = (select id from fx_s where name = 'sr-s2') and completed_at is null
+   from public.review_assignments where id = (select id from fx_sr_ra where who = 's2')),
+  (select concat_ws('|', submission_id, completed_at is not null) from public.review_assignments where id = (select id from fx_sr_ra where who = 's2')));
+
+-- Low: merging into an already-graded group refreshes the moved student's leaderboard entry (no stale solo/source score).
+select pg_temp.mk_a('lb-merge');
+select pg_temp.mk_group('lb-merge', 'src', 's1'), pg_temp.mk_group('lb-merge', 'dst', 's2');
+insert into fx_s select 'lb-src', pg_temp.submit('lb-merge', 'src', 'lb-src');
+insert into fx_s select 'lb-dst', pg_temp.submit('lb-merge', 'dst', 'lb-dst');
+insert into public.grader_results (class_id, submission_id, score, max_score, lint_passed, lint_output, lint_output_format)
+values (pg_temp.cls(), (select id from fx_s where name = 'lb-src'), 10, 100, true, '', 'text'),
+       (pg_temp.cls(), (select id from fx_s where name = 'lb-dst'), 95, 100, true, '', 'text');
+select pg_temp.keep('lb-merge', 'lb-merge', jsonb_build_array(pg_temp.t('lb-merge', '{"type": "merge_to_group", "from": ["src"], "into": "dst", "join": ["s1"], "seed": false}')));
+select pg_temp.check('16c merging into an already-graded group updates the moved student''s leaderboard entry',
+  (select autograder_score = 95 and submission_id = (select id from fx_s where name = 'lb-dst')
+   from public.assignment_leaderboard
+   where assignment_id = pg_temp.a('lb-merge')
+     and public_profile_id = (select public_profile_id from public.user_roles where class_id = pg_temp.cls() and private_profile_id = pg_temp.priv('s1'))),
+  (select concat_ws('|', autograder_score, submission_id)
+   from public.assignment_leaderboard
+   where assignment_id = pg_temp.a('lb-merge')
+     and public_profile_id = (select public_profile_id from public.user_roles where class_id = pg_temp.cls() and private_profile_id = pg_temp.priv('s1'))));
+
+-- ---------------------------------------------------------------------------------------------
 \o
 \pset format unaligned
 \pset tuples_only on

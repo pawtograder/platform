@@ -67,13 +67,14 @@ function setup(opts: Setup = {}) {
   const repositories = [{ id: 2, synced_repo_sha: opts.syncedRepoSha ?? null }];
   const client = {
     from(table: string) {
-      const filters: [string, unknown][] = [];
+      const filters: ((row: Row) => boolean)[] = [];
       let values: Row | null = null;
       const rows: Row[] = table === "repositories" ? repositories : jobs;
-      const matched = () => rows.filter((row) => filters.every(([column, value]) => row[column] === value));
+      const matched = () => rows.filter((row) => filters.every((fn) => fn(row)));
       const chain = {
         select: () => chain,
-        eq: (column: string, value: unknown) => (filters.push([column, value]), chain),
+        eq: (column: string, value: unknown) => (filters.push((row) => row[column] === value), chain),
+        in: (column: string, list: unknown[]) => (filters.push((row) => list.includes(row[column])), chain),
         update: (v: Row) => ((values = v), chain),
         maybeSingle: () => Promise.resolve({ data: matched()[0] ?? null, error: null }),
         then: (resolve: (r: unknown) => unknown) => {
@@ -471,6 +472,42 @@ Deno.test("sweep: stops between pull requests when the worker is stopping", asyn
   });
   assertEquals(counts.checked, 1);
 });
+
+Deno.test(
+  "sweep: High #6 claims an unmerged-closed (failed) seed PR and reconciles it when reopened and merged",
+  async () => {
+    const reopenedJob = { ...openJob(4), status: "failed", pr_closed_without_merge: true };
+    const stillClosedJob = { ...openJob(5), status: "failed", pr_closed_without_merge: true };
+    const { client, deps, reconciled } = setup({
+      jobs: [reopenedJob, stillClosedJob],
+      listed: [
+        { ...listing(4), status: "failed" },
+        { ...listing(5), status: "failed" }
+      ]
+    });
+    const counts = await sweepSeedPullRequests(client, {
+      ...deps,
+      getPullRequest: (_repository, number) => {
+        const headRef = `import/split-job-${number - 100}`;
+        // PR 104 was reopened and merged; PR 105 is still closed unmerged and should not re-call reconcile.
+        return Promise.resolve(
+          pull({
+            number,
+            headRef,
+            state: "closed",
+            merged: number === 104,
+            mergeCommitSha: number === 104 ? MERGE : null
+          })
+        );
+      }
+    });
+    assertEquals(counts, { checked: 2, reconciled: 1, failed: 0 });
+    assertEquals(
+      reconciled().map((args) => args.p_seed_job_id),
+      [4]
+    );
+  }
+);
 
 // ---------------------------------------------------------------------------------------------
 // github-repo-webhook

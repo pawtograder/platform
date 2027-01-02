@@ -573,7 +573,7 @@ export async function findSeedMergePush(
   if (push.provider !== "github" || push.forced || push.before === push.after) return null;
   const { data: jobs, error } = await adminSupabase
     .from("repository_seed_jobs")
-    .select("id, status, planned_result_sha, pr_number")
+    .select("id, status, planned_result_sha, pr_number, seed_ordered_at, created_at")
     .eq("target_repository_id", repositoryId)
     .eq("mode", "seed_main");
   if (error) {
@@ -581,8 +581,25 @@ export async function findSeedMergePush(
     scope.setTag("error_source", "seed_merge_lookup_failed");
     throw error;
   }
+  const allJobs = jobs ?? [];
+  const jobOrderKey = (j: { id: number; seed_ordered_at?: string | null; created_at?: string | null }) => {
+    const raw = j.seed_ordered_at ?? j.created_at ?? null;
+    const ms = raw ? Date.parse(raw) : Number.NaN;
+    return [Number.isFinite(ms) ? ms : 0, j.id] as const;
+  };
+  const isSupersededFailed = (j: (typeof allJobs)[number]) => {
+    if (j.status !== "failed") return false;
+    const [jMs, jId] = jobOrderKey(j);
+    return allJobs.some((other) => {
+      if (other.id === j.id || other.status === "cancelled") return false;
+      const [oMs, oId] = jobOrderKey(other);
+      return oMs > jMs || (oMs === jMs && oId > jId);
+    });
+  };
   // The plan is saved before anything is pushed.
-  const planned = new Map((jobs ?? []).filter((j) => j.planned_result_sha !== null).map((j) => [j.id, j]));
+  const planned = new Map(
+    allJobs.filter((j) => j.planned_result_sha !== null && !isSupersededFailed(j)).map((j) => [j.id, j])
+  );
   if (planned.size === 0) return null;
   for (const pr of await listPullRequests(push.repository, push.after)) {
     const job = planned.get(seedJobOfBranch(pr.headRef) ?? 0);

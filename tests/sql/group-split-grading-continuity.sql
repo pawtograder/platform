@@ -154,7 +154,7 @@ begin
     'created_at', now() - interval '2 hours', 'updated_at', now() - interval '1 hour', 'completed_at', now() - interval '1 hour', 'attempts', 1,
     'trigger_submission', true, 'triggered_by_user_id', (select user_id from fx_u where name = 'instr'),
     'triggered_by_profile_id', pg_temp.priv('instr'), 'submission_dispatch_status', 'not_requested', 'dispatch_generation', 0,
-    'post_seed_handout_sync_pending', false, 'pr_closed_numbers', '[]'::jsonb, 'pr_merge_left_by_sha', '{}'::jsonb) || p_over);
+    'post_seed_handout_sync_pending', false, 'pr_closed_numbers', '[]'::jsonb, 'pr_closed_without_merge', false, 'pr_merge_left_by_sha', '{}'::jsonb) || p_over);
   insert into public.repository_seed_jobs select v_job.*;
   v.job := v_job.id;
   insert into c select v.*;
@@ -2079,6 +2079,185 @@ select pg_temp.age('miss-stale'), pg_temp.expire('miss-stale');
 select pg_temp.again('miss-stale'), pg_temp.claim('miss-stale', 2, 200);
 select pg_temp.check('14e a run of an older generation changes nothing', pg_temp.missing('miss-stale') like '55P03%' and pg_temp.d('miss-stale') = 'ingesting|2|200.1'
   and not exists (select 1 from public.grader_results where submission_id = pg_temp.s('miss-stale')), pg_temp.d('miss-stale'));
+
+-- ---------------------------------------------------------------------------------------------
+-- 15. Review follow-ups: High #2 (deadline regrade vs delayed seed), High #3 (rejected/abandoned push),
+--     High #6 (close -> reopen -> merge seed PR), Medium #11 (giveUp dead-letter grading dispatch)
+-- ---------------------------------------------------------------------------------------------
+-- High #2: A regrade preview created BEFORE the seed order is promoted by an instructor via apply_deadline_regrade
+-- while the seed is pending (ordering 1) or before the seed inserts its row (ordering 2). Delayed seed must NOT override it.
+select pg_temp.mk_case(n) from unnest(array['rg-ord1', 'rg-ord2']) n;
+create temp table fx_rg(name text, staged_id bigint, cand_id bigint);
+do $$
+declare
+  v_n text;
+  v_c record;
+  v_staged bigint;
+  v_batch bigint;
+  v_cand bigint;
+begin
+  foreach v_n in array array['rg-ord1', 'rg-ord2'] loop
+    select * into v_c from c where name = v_n;
+    -- Staged preview created 2 hours ago (BEFORE seed_ordered_at = now() - 1 hour).
+    insert into public.submissions (class_id, assignment_id, assignment_group_id, repository_id, repository, sha, run_number, run_attempt, is_active, is_staged, is_not_graded, created_at)
+    values (pg_temp.cls(), v_c.a, v_c.tgt_group, v_c.tgt, 'test-org-cont/' || v_n || '-target', 'regrade-sha-' || v_n, 1, 1, false, true, false, now() - interval '2 hours')
+    returning id into v_staged;
+    insert into public.grader_results (class_id, submission_id, score, max_score, lint_passed, lint_output, lint_output_format)
+    values (pg_temp.cls(), v_staged, 88, 100, true, '', 'text');
+    insert into public.deadline_regrade_batches (class_id, assignment_id, created_by, old_due_date, new_due_date, status)
+    values (pg_temp.cls(), v_c.a, pg_temp.priv('instr'), now() - interval '2 days', now() + interval '7 days', 'open')
+    returning id into v_batch;
+    insert into public.deadline_regrade_candidates (batch_id, class_id, assignment_id, assignment_group_id, repository_id, repository, sha, commit_date, pushed_at, staged_submission_id, staged_status, staged_score, decision)
+    values (v_batch, pg_temp.cls(), v_c.a, v_c.tgt_group, v_c.tgt, 'test-org-cont/' || v_n || '-target', 'regrade-sha-' || v_n, now() - interval '2 hours', now() - interval '2 hours', v_staged, 'graded', 88, 'pending')
+    returning id into v_cand;
+    insert into fx_rg values (v_n, v_staged, v_cand);
+  end loop;
+end $$;
+-- Ordering 1: seed submission row is already pending when instructor promotes the regrade preview.
+select pg_temp.ingest('rg-ord1');
+create temp table fx_rg_out(name text, res text);
+insert into fx_rg_out
+select 'rg-ord1',
+  pg_temp.try(format(
+    'select public.apply_deadline_regrade(%s, %s, %s, %s, %s, true, %s)->>''status''',
+    rg.cand_id,
+    coalesce(st.submission_id::text, 'null'),
+    coalesce(st.score::text, 'null'),
+    rg.staged_id,
+    coalesce(public._deadline_regrade_submission_score(rg.staged_id)::text, 'null'),
+    coalesce(quote_literal(st.state_token), 'null')
+  ), 'instr')
+from fx_rg rg
+join c on c.name = rg.name
+left join lateral public._deadline_regrade_active_state(c.a, null, c.tgt_group) st on true
+where rg.name = 'rg-ord1';
+select pg_temp.check('15a High #2 ordering 1: apply_deadline_regrade promotes preview',
+  (select res = 'applied' from fx_rg_out where name = 'rg-ord1'), (select res from fx_rg_out where name = 'rg-ord1'));
+select pg_temp.complete('rg-ord1', 'rg-ord1', 1, 100);
+select pg_temp.check('15b High #2 ordering 1: delayed pending seed does NOT override instructor-approved regrade',
+  (select is_active from public.submissions where id = (select staged_id from fx_rg where name = 'rg-ord1'))
+  and not (select is_active from public.submissions where id = pg_temp.s('rg-ord1')),
+  (select concat_ws('|', (select is_active from public.submissions where id = (select staged_id from fx_rg where name = 'rg-ord1')),
+                         (select is_active from public.submissions where id = pg_temp.s('rg-ord1')), pg_temp.d('rg-ord1'))));
+-- Ordering 2: seed grading run has NOT inserted its submission row yet when instructor promotes the regrade preview.
+insert into fx_rg_out
+select 'rg-ord2',
+  pg_temp.try(format(
+    'select public.apply_deadline_regrade(%s, %s, %s, %s, %s, true, %s)->>''status''',
+    rg.cand_id,
+    coalesce(st.submission_id::text, 'null'),
+    coalesce(st.score::text, 'null'),
+    rg.staged_id,
+    coalesce(public._deadline_regrade_submission_score(rg.staged_id)::text, 'null'),
+    coalesce(quote_literal(st.state_token), 'null')
+  ), 'instr')
+from fx_rg rg
+join c on c.name = rg.name
+left join lateral public._deadline_regrade_active_state(c.a, null, c.tgt_group) st on true
+where rg.name = 'rg-ord2';
+select pg_temp.check('15c High #2 ordering 2: apply_deadline_regrade promotes preview before seed inserts',
+  (select res = 'applied' from fx_rg_out where name = 'rg-ord2'), (select res from fx_rg_out where name = 'rg-ord2'));
+select pg_temp.ingest('rg-ord2');
+select pg_temp.complete('rg-ord2', 'rg-ord2', 1, 100);
+select pg_temp.check('15d High #2 ordering 2: later-inserted seed does NOT override instructor-approved regrade',
+  (select is_active from public.submissions where id = (select staged_id from fx_rg where name = 'rg-ord2'))
+  and not (select is_active from public.submissions where id = pg_temp.s('rg-ord2')),
+  (select concat_ws('|', (select is_active from public.submissions where id = (select staged_id from fx_rg where name = 'rg-ord2')),
+                         (select is_active from public.submissions where id = pg_temp.s('rg-ord2')), pg_temp.d('rg-ord2'))));
+
+-- High #3: Seed yields to a newer pending push; that push is then rejected (case A) or abandoned (case B).
+-- The seed submission must be re-evaluated and activated so the split group is not left with zero active submissions.
+select pg_temp.mk_case(n) from unnest(array['rej-push', 'abn-push']) n;
+-- Case A: rejected newer pending push via delete_rejected_submission_with_lease.
+select pg_temp.ingest('rej-push');
+insert into s select 'rej-push-newer', (pg_temp.svc(format(
+  'select public.create_submission_with_ingestion_lease(%s, %s, %L, %s, ''newer-sha-rej'', 200, 1, %L, null, %s)',
+  (pg_temp.c('rej-push')).a, pg_temp.cls(), 'test-org-cont/rej-push-target', (pg_temp.c('rej-push')).tgt, pg_temp.token('rej-push-newer'), (pg_temp.c('rej-push')).tgt_group
+)) #>> '{}')::bigint;
+select pg_temp.complete('rej-push', 'rej-push', 1, 100);
+select pg_temp.check('15e High #3 setup: seed yielded to newer pending push',
+  not (select is_active from public.submissions where id = pg_temp.s('rej-push'))
+  and not (select is_active from public.submissions where id = pg_temp.s('rej-push-newer')));
+select pg_temp.svc(format('select public.delete_rejected_submission_with_lease(%s, %L)', pg_temp.s('rej-push-newer'), pg_temp.token('rej-push-newer')));
+select pg_temp.check('15f High #3 case A: rejecting the blocking pending push activates the yielded seed',
+  (select is_active from public.submissions where id = pg_temp.s('rej-push'))
+  and (pg_temp.j('rej-push')).submission_dispatch_status = 'completed'
+  and (pg_temp.j('rej-push')).submission_dispatch_error is null,
+  concat_ws('|', (select is_active from public.submissions where id = pg_temp.s('rej-push')), pg_temp.d('rej-push')));
+
+-- Case B: blocking pending push is abandoned (lease expired > 15m ago) and seed_repair_sweep re-evaluates.
+select pg_temp.ingest('abn-push');
+insert into s select 'abn-push-newer', (pg_temp.svc(format(
+  'select public.create_submission_with_ingestion_lease(%s, %s, %L, %s, ''newer-sha-abn'', 201, 1, %L, null, %s)',
+  (pg_temp.c('abn-push')).a, pg_temp.cls(), 'test-org-cont/abn-push-target', (pg_temp.c('abn-push')).tgt, pg_temp.token('abn-push-newer'), (pg_temp.c('abn-push')).tgt_group
+)) #>> '{}')::bigint;
+select pg_temp.complete('abn-push', 'abn-push', 1, 100);
+update public.submission_ingestion_leases set leased_at = now() - interval '20 minutes' where submission_id = pg_temp.s('abn-push-newer');
+update public.submissions set created_at = now() - interval '20 minutes', ingestion_leased_at = now() - interval '20 minutes' where id = pg_temp.s('abn-push-newer');
+select public.seed_repair_sweep();
+select pg_temp.check('15g High #3 case B: repair sweep activates the yielded seed when blocking push lease is abandoned',
+  (select is_active from public.submissions where id = pg_temp.s('abn-push'))
+  and (pg_temp.j('abn-push')).submission_dispatch_status = 'completed'
+  and (pg_temp.j('abn-push')).submission_dispatch_error is null,
+  concat_ws('|', (select is_active from public.submissions where id = pg_temp.s('abn-push')), pg_temp.d('abn-push')));
+
+-- High #6: Close -> reopen -> merge of a seed PR resumes grading automatically, is idempotent, and rejects superseded jobs.
+select pg_temp.mk_case(n, false, '{"status": "pr_opened", "pr_number": 12, "result_sha": null, "completed_at": null, "effective_handout_sha": "handout-1"}')
+from unnest(array['pr-reopen', 'pr-reopen-sup']) n;
+select pg_temp.close_pr('pr-reopen', 'false');
+select pg_temp.check('15h High #6: unmerged-closed PR is surfaced by open-PR reconciliation sweep',
+  exists (select 1 from public.list_open_seed_pull_requests_for_reconciliation(0) l where l.seed_job_id = (pg_temp.c('pr-reopen')).job));
+select pg_temp.check('15i High #6: reopened and merged PR transitions failed -> completed and queues grading once',
+  pg_temp.close_pr('pr-reopen', 'true, ''reopen-merge-sha'', true')
+    = '{"ok": true, "status": "completed", "should_dispatch_grading": true, "should_enqueue_handout_sync": true}'
+  and pg_temp.js('pr-reopen') = 'completed|reopen-merge-sha'
+  and pg_temp.msgs('pr-reopen') = 1,
+  pg_temp.js('pr-reopen') || ' msgs=' || pg_temp.msgs('pr-reopen'));
+select pg_temp.check('15j High #6: redelivered merge is idempotent and queues no second grading job',
+  pg_temp.close_pr('pr-reopen', 'true, ''reopen-merge-sha'', true')->>'already_reconciled' = 'true'
+  and pg_temp.msgs('pr-reopen') = 1);
+-- Superseded unmerged-closed PR must NOT resume grading after a newer seed job was ordered for the same target repo.
+select pg_temp.close_pr('pr-reopen-sup', 'false');
+insert into public.repository_seed_jobs (class_id, assignment_id, transition_id, git_provider, source_repository_id, target_repository_id, target_group_id, approved_recipient_profile_ids, mode, status, seed_ordered_at)
+select class_id, assignment_id, transition_id, git_provider, source_repository_id, target_repository_id, target_group_id, approved_recipient_profile_ids, mode, 'pending', now()
+from public.repository_seed_jobs where id = (pg_temp.c('pr-reopen-sup')).job;
+select pg_temp.check('15k High #6: superseded unmerged-closed PR refuses to resume grading on later merge',
+  pg_temp.close_pr('pr-reopen-sup', 'true, ''late-merge-sha'', true') @> '{"already_reconciled": true, "status": "failed", "reason": "superseded_by_newer_seed"}'
+  and pg_temp.js('pr-reopen-sup') like 'failed|%'
+  and pg_temp.msgs('pr-reopen-sup') = 0,
+  pg_temp.close_pr('pr-reopen-sup', 'true, ''late-merge-sha'', true')::text);
+
+-- Medium #11: Dead-lettering a completed copy before grading reservation records failed grading dispatch so repair sweep stops looping.
+select pg_temp.mk_case('dlq-grade');
+create temp table fx_dlq_msg as
+  select (select msg_id from pgmq.q_repository_seed where message->>'seed_job_id' = (pg_temp.c('dlq-grade')).job::text limit 1) as msg_id;
+-- If no message queued yet, enqueue one and read it once so read_ct = 1.
+do $$
+declare
+  v_mid bigint;
+begin
+  perform public._enqueue_repository_seed_job((pg_temp.c('dlq-grade')).job);
+  select msg_id into v_mid from pgmq_public.seed_worker_read(60, 100)
+  where message->>'seed_job_id' = (pg_temp.c('dlq-grade')).job::text
+  order by msg_id desc limit 1;
+  update fx_dlq_msg set msg_id = v_mid;
+end $$;
+select pgmq_public.seed_worker_dead_letter(
+  (select msg_id from fx_dlq_msg),
+  1,
+  jsonb_build_object('seed_job_id', (pg_temp.c('dlq-grade')).job),
+  'Grading worker exhausted retries before dispatch reservation'
+);
+select pg_temp.check('15l Medium #11: dead-lettering completed copy records failed grading dispatch',
+  (pg_temp.j('dlq-grade')).status = 'completed'
+  and (pg_temp.j('dlq-grade')).submission_dispatch_status = 'failed'
+  and (pg_temp.j('dlq-grade')).submission_dispatch_error like '%exhausted retries%',
+  pg_temp.d('dlq-grade'));
+select public.seed_repair_sweep();
+select pg_temp.check('15m Medium #11: repair sweep does NOT requeue dead-lettered grading job',
+  pg_temp.msgs('dlq-grade') = 0,
+  'msgs=' || pg_temp.msgs('dlq-grade') || ' ' || pg_temp.d('dlq-grade'));
+
 set constraints all immediate;
 
 \o

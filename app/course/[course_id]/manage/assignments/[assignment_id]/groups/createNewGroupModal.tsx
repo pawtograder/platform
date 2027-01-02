@@ -3,16 +3,18 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { groupNameRequirementsText, isValidGroupName } from "@/lib/groupNameValidation";
 import { createClient } from "@/utils/supabase/client";
 import { Assignment, AssignmentGroupWithMembersAndMentor } from "@/utils/supabase/DatabaseTypes";
-import { Box, Button, Code, Dialog, Field, Flex, Input, Portal, Text } from "@chakra-ui/react";
+import { Box, Button, Code, Dialog, Field, Flex, HStack, Input, Portal, Text } from "@chakra-ui/react";
 import { MultiValue, Select } from "chakra-react-select";
 import { useMemo, useState } from "react";
 import { useUngroupedStudentProfiles } from "./bulkCreateGroupModal";
 import { useGroupManagement } from "./GroupManagementContext";
 import { useLiveState } from "./transitionData";
 import {
+  type GroupRepoTransitionsFlag,
   LookupProblem,
   SourceCommits,
   takenNameError,
+  TransitionFlagStatus,
   unreadableOwners,
   useCanTransitionGroups,
   useOwnerNames,
@@ -25,11 +27,11 @@ const NO_OWNERS: OwnerKey[] = [];
 export default function CreateNewGroup({
   groups,
   assignment,
-  transitionsEnabled
+  transitionsFlag
 }: {
   groups: AssignmentGroupWithMembersAndMentor[];
   assignment: Assignment;
-  transitionsEnabled: boolean;
+  transitionsFlag: GroupRepoTransitionsFlag;
 }) {
   const [newGroupName, setNewGroupName] = useState<string>("");
   const [selectedMembers, setSelectedMembers] = useState<
@@ -52,10 +54,11 @@ export default function CreateNewGroup({
   const [open, setOpen] = useState(false);
   const [wantsImport, setWantsImport] = useState(true);
   const canTransition = useCanTransitionGroups();
-  const mayImport =
-    canTransition &&
-    assignment.group_config === "both" &&
-    copyUnavailableReason(assignment.repo_mode, transitionsEnabled) === null;
+  const repoSupportsImport =
+    canTransition && assignment.group_config === "both" && copyUnavailableReason(assignment.repo_mode, true) === null;
+  const flagReady = !repoSupportsImport || transitionsFlag.status === "ready";
+  const flagBlocksSave = repoSupportsImport && selectedMembers.length > 0 && !flagReady;
+  const mayImport = repoSupportsImport && transitionsFlag.status === "ready" && transitionsFlag.enabled === true;
   const owners = useMemo(
     () => (open && mayImport ? selectedMembers.map((m) => profileKey(m.value)) : NO_OWNERS),
     [open, mayImport, selectedMembers]
@@ -130,9 +133,10 @@ export default function CreateNewGroup({
                     (!isValidGroupName(newGroupName, assignment.repo_mode) || importNameError !== null)
                   }
                 >
-                  <Field.Label>
-                    Choose a name for the group or
+                  <HStack justify="space-between" align="center" width="100%" gap={2}>
+                    <Field.Label mb={0}>Choose a name for the group</Field.Label>
                     <Button
+                      type="button"
                       size="xs"
                       variant="subtle"
                       colorPalette={"gray"}
@@ -146,7 +150,7 @@ export default function CreateNewGroup({
                     >
                       generate a random name
                     </Button>
-                  </Field.Label>
+                  </HStack>
                   <Input name="name" value={newGroupName} onChange={(e) => setNewGroupName(e.target.value)} />
                   <Field.ErrorText>
                     {importNameError ?? groupNameRequirementsText(assignment.repo_mode)}
@@ -168,6 +172,10 @@ export default function CreateNewGroup({
                     maximum {assignment.max_group_size ?? "any"} members.
                   </Field.ErrorText>
                 </Field.Root>
+                <TransitionFlagStatus
+                  flag={transitionsFlag}
+                  required={repoSupportsImport && (selectedMembers.length > 0 || transitionsFlag.status === "error")}
+                />
                 {loading && (
                   <Text fontSize="sm" color="fg.muted">
                     Looking up these students&apos; repositories…
@@ -200,6 +208,7 @@ export default function CreateNewGroup({
                     disabled={
                       !isValidGroupName(newGroupName, assignment.repo_mode) ||
                       loading ||
+                      flagBlocksSave ||
                       (importing && (failed || unreadable.length > 0 || importNameError !== null))
                     }
                   >

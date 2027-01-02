@@ -221,6 +221,15 @@ SELECT public.delete_repository_rows(ARRAY[994517])" 0 seed-race-renew-delete-b 
   wait "$renewal"
 } &
 {
+  # Medium #12: lease renewal blocked behind a FOR SHARE holder must re-check expiry AFTER acquiring FOR UPDATE.
+  sql "SELECT public.acquire_repository_git_lease(994508, '$(priv 0)', 'sync_repo_to_handout', 1)" >"$OUT/renew-expiry.lease"
+  session "SELECT 1 FROM public.repository_git_leases WHERE repository_id = 994508 FOR SHARE \\g /dev/null
+SELECT 'shared'" 2.2 seed-race-renew-expiry-a >"$OUT/renew-expiry.a" &
+  sharer=$!
+  session "SELECT public.renew_repository_git_lease(994508, '$(priv 0)', 120)" 0 seed-race-renew-expiry-b seed-race-renew-expiry-a >"$OUT/renew-expiry.b"
+  wait "$sharer"
+} &
+{
   # One after the other, because a sweep wakes every waiting job.
   strand 18
   race sweep-delete "$SWEEP" "$(delete_assignment 18)"
@@ -246,7 +255,7 @@ done
 wait
 
 for name in lease-group join-group lease-solo join-solo lease-lease publish-ready ready-publish lease-delete delete-lease publish-add \
-  lease-disable-group disable-lease-group lease-disable-solo disable-lease-solo renew-delete sweep-delete delete-sweep both-wait; do
+  lease-disable-group disable-lease-group lease-disable-solo disable-lease-solo renew-delete renew-expiry sweep-delete delete-sweep both-wait; do
   grep -qx "$name" "$OUT/waited" || fail "$name: the second session did not wait for the first: $(out "$name.a") / $(out "$name.b")"
 done
 echo "PASS: in every race the second session waits"
@@ -291,6 +300,8 @@ eq "once both are committed the job is cancelled" "$(sql "$(lease 21)") $(job 21
 eq "the lease is renewed" "$(out renew-delete.lease) $(out renew-delete.a)" "t t committed"
 has "deleting its repository is then refused" '55006' renew-delete.b
 eq "the renewed lease stays" "$(sql "SELECT count(*) FROM public.repository_git_leases WHERE repository_id = 994517 AND leased_until > now()")" 1
+# 10b. Medium #12: renewal waiting behind FOR SHARE until past expiry MUST return false.
+eq "expired lease renewal behind FOR SHARE is rejected" "$(out renew-expiry.lease) $(out renew-expiry.a) $(out renew-expiry.b)" "t shared committed f committed"
 # 11.
 eq "sweep first: it wakes the job, which is then deleted" "$(out sweep-delete.a) $(out sweep-delete.b)" "1 committed true committed"
 eq "deletion first: the sweep finds nothing" "$(out delete-sweep.a) $(out delete-sweep.b)" "true committed 0 committed"

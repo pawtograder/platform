@@ -631,14 +631,25 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = ''
 AS $$
+DECLARE
+  v_leased_until timestamptz;
 BEGIN
   IF p_ttl_seconds IS NULL OR p_ttl_seconds < 1 THEN
     RAISE EXCEPTION 'A git lease lasts at least 1 second' USING ERRCODE = 'invalid_parameter_value';
   END IF;
+  -- Lock first, then read the clock: a single UPDATE evaluates clock_timestamp() before waiting on a
+  -- concurrent FOR SHARE lock, and EvalPlanQual does not re-evaluate the predicate if the blocker
+  -- committed without modifying the row.
+  SELECT l.leased_until INTO v_leased_until
+  FROM public.repository_git_leases l
+  WHERE l.repository_id = p_repository_id AND l.owner_token = p_owner_token
+  FOR UPDATE;
+  IF NOT FOUND OR v_leased_until <= clock_timestamp() THEN
+    RETURN false;
+  END IF;
   UPDATE public.repository_git_leases l
   SET leased_until = clock_timestamp() + make_interval(secs => p_ttl_seconds)
-  WHERE l.repository_id = p_repository_id AND l.owner_token = p_owner_token
-    AND l.leased_until > clock_timestamp();
+  WHERE l.repository_id = p_repository_id AND l.owner_token = p_owner_token;
   RETURN FOUND;
 END;
 $$;

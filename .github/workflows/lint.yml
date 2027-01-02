@@ -401,6 +401,9 @@ jobs:
       # The office hours onboarding suites (#1347) test pure rules and a hook with mocked data, so
       # they go here by name for the same reason.
       # gradingAutomation (#1530) tests the grading automation form helpers in lib/gradingAutomation.ts.
+      # Group repo transitions, archived groups, and companion suites (#1278, #1282, #1572): pure-logic
+      # and jsdom component/hook tests with no database. git-provider-fanout.test.ts is intentionally
+      # omitted while its two pre-existing origin/staging failures remain unresolved.
       - name: Run Jest unit tests
         run: |
           npx jest --runInBand \
@@ -434,6 +437,16 @@ jobs:
             tests/unit/onboarding-seen.test.ts \
             tests/unit/repo-web-url.test.ts \
             tests/unit/gradingAutomation.test.ts \
+            tests/unit/archived-assignment-groups.test.tsx \
+            tests/unit/archived-group-grading-queue.test.tsx \
+            tests/unit/deadline-regrade-review.test.tsx \
+            tests/unit/group-transitions-staging.test.tsx \
+            tests/unit/issue-1282-repo-source.test.ts \
+            tests/unit/notification-teaser-group-member.test.tsx \
+            tests/unit/playwright-webkit-ignore.test.ts \
+            tests/unit/self-review-thread-lock-and-default-review.test.tsx \
+            tests/unit/staging-group-transitions-harness.test.ts \
+            tests/unit/submission-switcher-and-selector.test.tsx \
             tests/unit/bugReport
 
   # Guard-rail render tests: assert templates/validations.yaml still REFUSES a

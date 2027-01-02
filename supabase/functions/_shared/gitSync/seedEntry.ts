@@ -192,7 +192,9 @@ export async function runSeedMessage(msg: SeedMessage, ctx: SeedMessageContext):
     if (await circuitIsOpen(client, row, row.target_repository_id)) {
       return await requeue(msg, ctx, CIRCUIT_OPEN_DELAY_SECONDS, envelope.retry_count ?? 0, "circuit_open");
     }
-    return await runWithLease(msg, ctx, jobId, row.target_repository_id);
+    return await runWithLease(msg, ctx, jobId, row.target_repository_id, (status) => {
+      if (row) row = { ...row, status };
+    });
   } catch (e) {
     const why = describe(e);
     ctx.log({ msg: "seed failed", msg_id: msg.msg_id, seed_job_id: jobId, error: why });
@@ -289,7 +291,13 @@ export async function githubCircuitIsOpen(client: Admin, org: string): Promise<b
   return circuit?.state === "open" && (!circuit.open_until || new Date(circuit.open_until) > new Date());
 }
 
-async function runWithLease(msg: SeedMessage, ctx: SeedMessageContext, jobId: number, repositoryId: number) {
+async function runWithLease(
+  msg: SeedMessage,
+  ctx: SeedMessageContext,
+  jobId: number,
+  repositoryId: number,
+  onStatusRecorded: (status: JobRow["status"]) => void
+) {
   const { client, admin, runtime } = ctx;
   const ownerToken = crypto.randomUUID();
   const expiresAt = Date.now() + runtime.leaseTtlSeconds * 1000;
@@ -328,7 +336,10 @@ async function runWithLease(msg: SeedMessage, ctx: SeedMessageContext, jobId: nu
     outcome = await seed(ctx, loaded, lease);
     // Dead-lettering fails the job and moves the message in one transaction. Failing it here first would leave a
     // failed job whose message still waits, if this process died in between.
-    if (!needsOperator(outcome)) await recordOutcome(client, row, outcome);
+    if (!needsOperator(outcome)) {
+      await recordOutcome(client, row, outcome);
+      onStatusRecorded(outcome.status);
+    }
   } finally {
     ctx.onLease(null);
     await releaseRepositoryLease(admin, repositoryId, ownerToken);
@@ -432,6 +443,11 @@ async function seed(ctx: SeedMessageContext, loaded: LoadedSeedJob, held: SeedLe
 async function recordOutcome(client: Admin, row: JobRow, outcome: SeedOutcome): Promise<void> {
   const now = new Date().toISOString();
   const pr = outcome.pullRequest;
+  const needsPostSeedHandoutSync =
+    outcome.status === "completed" &&
+    outcome.needsHandoutSync &&
+    row.git_provider === "github" &&
+    row.mode === "seed_main";
   const { error } = await client
     .from("repository_seed_jobs")
     .update({
@@ -439,11 +455,17 @@ async function recordOutcome(client: Admin, row: JobRow, outcome: SeedOutcome): 
       error: outcome.error ?? null,
       updated_at: now,
       ...(outcome.status === "pr_opened" ? {} : { completed_at: now }),
+      ...(needsPostSeedHandoutSync ? { post_seed_handout_sync_pending: true } : {}),
       ...(outcome.resultSha ? { result_sha: outcome.resultSha } : {}),
       ...(outcome.plannedTreeSha ? { planned_tree_sha: outcome.plannedTreeSha } : {}),
       ...(outcome.targetBranch ? { target_branch: outcome.targetBranch } : {}),
       ...(outcome.seedOrderedAt ? { seed_ordered_at: outcome.seedOrderedAt } : {}),
       ...(pr ? { pr_number: pr.number, pr_url: pr.url } : {}),
+      ...(outcome.prClosedWithoutMerge
+        ? { pr_closed_without_merge: true }
+        : outcome.status === "completed" || outcome.status === "pr_opened" || outcome.status === "pr_merged_modified"
+          ? { pr_closed_without_merge: false }
+          : {}),
       // One that was reopened after a retry is the job's again. The list is of those that don't count any more.
       ...(pr && row.pr_closed_numbers.includes(pr.number)
         ? { pr_closed_numbers: row.pr_closed_numbers.filter((number) => number !== pr.number) }

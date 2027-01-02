@@ -157,7 +157,7 @@ begin
     'approved_recipient_profile_ids', p_approved, 'mode', 'seed_main', 'import_mode', 'merge_base', 'status', p_status,
     'created_at', now(), 'updated_at', now(), 'attempts', 0, 'trigger_submission', false,
     'submission_dispatch_status', 'not_requested', 'dispatch_generation', 0,
-    'post_seed_handout_sync_pending', false, 'pr_closed_numbers', '[]'::jsonb, 'pr_merge_left_by_sha', '{}'::jsonb) || p_over);
+    'post_seed_handout_sync_pending', false, 'pr_closed_numbers', '[]'::jsonb, 'pr_closed_without_merge', false, 'pr_merge_left_by_sha', '{}'::jsonb) || p_over);
   insert into public.repository_seed_jobs select v_row.* returning id into v_id;
   return v_id;
 end $$;
@@ -879,6 +879,30 @@ select pg_temp.check('9l with the jobs, leases and waiting messages', not exists
   and (select bool_and(pg_temp.status(id) is null and pg_temp.msgs(id) = 0) and count(*) = 4 from j where name like 'del-%')
   and not exists (select 1 from public.repository_git_leases));
 select pg_temp.check('9m and leaves other jobs'' messages', pg_temp.msgs(0) = 1);
+
+-- ---------------------------------------------------------------------------------------------
+-- 10. Medium #10: identical copy_groups_from_assignment re-copy must NOT cancel pending seed jobs
+-- ---------------------------------------------------------------------------------------------
+select pg_temp.mk_assignment('copy-src'), pg_temp.mk_assignment('copy-dst');
+with t as (
+  insert into public.assignment_group_transitions (class_id, assignment_id, transition_type, actor_user_id)
+  values (pg_temp.cls(), pg_temp.a('copy-dst'), 'split_to_groups', (select user_id from fx_u where name = 'instr'))
+  returning assignment_id, id
+) insert into fx_t select * from t;
+select pg_temp.mk_group('copy-src', 'team-alpha', 's1', 's2');
+select pg_temp.try(format('select public.copy_groups_from_assignment(%s, %s, %s)', pg_temp.cls(), pg_temp.a('copy-src'), pg_temp.a('copy-dst')), 'instr');
+select pg_temp.mk_repo('copy-src', 'copy-src-repo', pg_temp.g('copy-src', 'team-alpha'), null, true);
+select pg_temp.mk_repo('copy-dst', 'copy-dst-repo',
+  (select id from public.assignment_groups where assignment_id = pg_temp.a('copy-dst') and name = 'team-alpha' and archived_at is null),
+  null, true);
+insert into j values ('copy-pending', pg_temp.mk_job('copy-dst', 'copy-src-repo',
+  (select id from public.assignment_groups where assignment_id = pg_temp.a('copy-dst') and name = 'team-alpha' and archived_at is null),
+  null, 'pending', pg_temp.privs('s1', 's2'), jsonb_build_object('target_repository_id', pg_temp.r('copy-dst-repo'))));
+-- Identical re-copy: same roster, no membership change.
+select pg_temp.try(format('select public.copy_groups_from_assignment(%s, %s, %s)', pg_temp.cls(), pg_temp.a('copy-src'), pg_temp.a('copy-dst')), 'instr');
+select pg_temp.check('10a Medium #10: identical copy_groups_from_assignment re-copy keeps pending seed job',
+  pg_temp.status(pg_temp.j('copy-pending')) = 'pending',
+  pg_temp.status(pg_temp.j('copy-pending')));
 
 \o
 select case when ok then 'PASS' else 'FAIL' end as result, name, coalesce(detail, '') as detail

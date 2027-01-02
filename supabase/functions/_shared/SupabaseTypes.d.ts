@@ -10218,6 +10218,7 @@ export type Database = {
           planned_tree_sha: string | null;
           post_seed_handout_sync_pending: boolean;
           pr_closed_numbers: number[];
+          pr_closed_without_merge: boolean;
           pr_merge_left_by_sha: Json;
           pr_merge_pushed_at: string | null;
           pr_merge_sha: string | null;
@@ -10248,6 +10249,7 @@ export type Database = {
           triggered_by_user_id: string | null;
           updated_at: string;
           warning: Pii<"free_text", string> | null;
+          yielded_to_pending_submission_id: number | null;
         };
         Insert: {
           approved_recipient_profile_ids: string[];
@@ -10272,6 +10274,7 @@ export type Database = {
           planned_tree_sha?: string | null;
           post_seed_handout_sync_pending?: boolean;
           pr_closed_numbers?: number[];
+          pr_closed_without_merge?: boolean;
           pr_merge_left_by_sha?: Json;
           pr_merge_pushed_at?: string | null;
           pr_merge_sha?: string | null;
@@ -10302,6 +10305,7 @@ export type Database = {
           triggered_by_user_id?: string | null;
           updated_at?: string;
           warning?: string | null;
+          yielded_to_pending_submission_id?: number | null;
         };
         Update: {
           approved_recipient_profile_ids?: string[];
@@ -10326,6 +10330,7 @@ export type Database = {
           planned_tree_sha?: string | null;
           post_seed_handout_sync_pending?: boolean;
           pr_closed_numbers?: number[];
+          pr_closed_without_merge?: boolean;
           pr_merge_left_by_sha?: Json;
           pr_merge_pushed_at?: string | null;
           pr_merge_sha?: string | null;
@@ -10356,6 +10361,7 @@ export type Database = {
           triggered_by_user_id?: string | null;
           updated_at?: string;
           warning?: string | null;
+          yielded_to_pending_submission_id?: number | null;
         };
         Relationships: [
           {
@@ -15714,6 +15720,10 @@ export type Database = {
         Args: { p_assignment_id: number };
         Returns: undefined;
       };
+      _lock_assignment_groups_for_review_write_internal: {
+        Args: { p_assignment_id: number };
+        Returns: undefined;
+      };
       _lock_seed_job_for_dispatch: {
         Args: { p_seed_job_id: number; p_update_repository?: boolean };
         Returns: {
@@ -15739,6 +15749,7 @@ export type Database = {
           planned_tree_sha: string | null;
           post_seed_handout_sync_pending: boolean;
           pr_closed_numbers: number[];
+          pr_closed_without_merge: boolean;
           pr_merge_left_by_sha: Json;
           pr_merge_pushed_at: string | null;
           pr_merge_sha: string | null;
@@ -15769,6 +15780,7 @@ export type Database = {
           triggered_by_user_id: string | null;
           updated_at: string;
           warning: string | null;
+          yielded_to_pending_submission_id: number | null;
         };
         SetofOptions: {
           from: "*";
@@ -15802,6 +15814,7 @@ export type Database = {
           planned_tree_sha: string | null;
           post_seed_handout_sync_pending: boolean;
           pr_closed_numbers: number[];
+          pr_closed_without_merge: boolean;
           pr_merge_left_by_sha: Json;
           pr_merge_pushed_at: string | null;
           pr_merge_sha: string | null;
@@ -15832,6 +15845,7 @@ export type Database = {
           triggered_by_user_id: string | null;
           updated_at: string;
           warning: string | null;
+          yielded_to_pending_submission_id: number | null;
         };
         SetofOptions: {
           from: "*";
@@ -15849,6 +15863,10 @@ export type Database = {
         Returns: undefined;
       };
       _lock_submission_group_is_archived: {
+        Args: { p_submission_id: number };
+        Returns: boolean;
+      };
+      _lock_submission_group_is_archived_internal: {
         Args: { p_submission_id: number };
         Returns: boolean;
       };
@@ -15910,6 +15928,10 @@ export type Database = {
         };
         Returns: Json;
       };
+      _reevaluate_yielded_seed_job_locked: {
+        Args: { p_seed_job_id: number };
+        Returns: boolean;
+      };
       _require_review_assignment_submission_ready: {
         Args: { p_class_id: number; p_submission_id: number };
         Returns: undefined;
@@ -15939,6 +15961,10 @@ export type Database = {
         Args: { p_class_id: number };
         Returns: string;
       };
+      _seed_blocking_pending_submission_id: {
+        Args: { p_seed_job_id: number; p_submission_id: number };
+        Returns: number;
+      };
       _seed_dispatch_abandoned: {
         Args: { p_seed_job_id: number };
         Returns: boolean;
@@ -15954,6 +15980,10 @@ export type Database = {
       };
       _seed_job_recipients_current: {
         Args: { p_seed_job_id: number };
+        Returns: boolean;
+      };
+      _seed_submission_permanently_superseded: {
+        Args: { p_seed_job_id: number; p_submission_id: number };
         Returns: boolean;
       };
       _seed_submission_superseded: {
@@ -16000,6 +16030,10 @@ export type Database = {
         Returns: string[];
       };
       _submission_in_archived_group: {
+        Args: { p_submission_id: number };
+        Returns: boolean;
+      };
+      _submission_in_archived_group_internal: {
         Args: { p_submission_id: number };
         Returns: boolean;
       };

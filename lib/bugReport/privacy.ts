@@ -1910,6 +1910,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "repository_seed_jobs.planned_tree_sha": "none",
   "repository_seed_jobs.post_seed_handout_sync_pending": "none",
   "repository_seed_jobs.pr_closed_numbers": "none",
+  "repository_seed_jobs.pr_closed_without_merge": "none",
   "repository_seed_jobs.pr_merge_left_by_sha": "none",
   "repository_seed_jobs.pr_merge_pushed_at": "none",
   "repository_seed_jobs.pr_merge_sha": "none",
@@ -1944,6 +1945,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "repository_seed_jobs.updated_at": "none",
   // Worker text, like error
   "repository_seed_jobs.warning": "free_text",
+  "repository_seed_jobs.yielded_to_pending_submission_id": "none",
   "review_assignment_rubric_parts.class_id": "none",
   "review_assignment_rubric_parts.created_at": "none",
   "review_assignment_rubric_parts.id": "none",
@@ -2734,11 +2736,13 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _leave_assignment_group: "free_text",
   // internal: takes locks and returns nothing
   _lock_assignment_groups_for_review_write: "none",
+  _lock_assignment_groups_for_review_write_internal: "none",
   // service_role internal: the locked seed job
   _lock_seed_job_for_dispatch: { $table: "repository_seed_jobs" },
   _lock_seed_job_for_retry: { $table: "repository_seed_jobs" },
   _lock_seed_submitter: "none",
   _lock_submission_group_is_archived: "none",
+  _lock_submission_group_is_archived_internal: "none",
   // service_role internal: limits how long the next lock is waited for; returns nothing
   _limit_transition_lock_wait: "none",
   // service_role internal: takes locks; returns nothing
@@ -2751,6 +2755,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // internal: refuses a direct review assignment on a submission that is not ready to grade; returns nothing
   // ids of pushes (commit ids and a time), each with a version
   _prune_unstamped_push_events: "none",
+  _reevaluate_yielded_seed_job_locked: "none",
   // service_role internal: the response of publish_assignment_group_transitions
   _publish_group_transitions_once: {
     $: "none",
@@ -2775,7 +2780,9 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // service_role internal cron reminder class selector (returns class IDs)
   _select_grading_reminder_cron_classes: "none",
   // service_role internal repository seeding: a boolean, private profile ids, and an advisory lock (void)
+  _seed_blocking_pending_submission_id: "none",
   _seed_job_recipients_current: "none",
+  _seed_submission_permanently_superseded: "none",
   _seed_submission_superseded: "none",
   _seed_target_chose_since: "none",
   _seed_target_lock: "none",
@@ -2785,6 +2792,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // internal: profile ids of graders with a grading conflict with a submission's students
   _submission_conflicted_grader_profile_ids: "none",
   _submission_in_archived_group: "none",
+  _submission_in_archived_group_internal: "none",
   _submission_matches_seed_job: "none",
   _submission_review_is_completable: "none",
   _submission_review_recompute_scores: "none",

@@ -83,6 +83,8 @@ interface Scenario {
   grade?: () => Promise<unknown>;
   /** How many times putting the message back fails first. */
   requeueFailures?: number;
+  /** HTTP status to fail `enqueue_post_seed_handout_sync` with. */
+  enqueueHandoutSyncStatus?: number;
   /** Answers what records a dispatch's outcome. */
   record?: () => { status?: number; body: unknown };
   circuitOpen?: boolean;
@@ -218,6 +220,9 @@ async function seedOnce(scenario: Scenario, check: (run: Run) => Promise<void>) 
           calls.push({ rpc, body });
           assert(rpc in answers, `unexpected RPC ${rpc}`);
           if (rpc === "seed_worker_requeue" && requeueFailures-- > 0) return json({ message: "down" }, 400);
+          if (rpc === "enqueue_post_seed_handout_sync" && scenario.enqueueHandoutSyncStatus) {
+            return json({ message: "handout sync enqueue failed" }, scenario.enqueueHandoutSyncStatus);
+          }
           const failure = rpc.startsWith("seed_mark_") ? scenario.record?.().status : undefined;
           return json(answers[rpc](), failure);
         }
@@ -974,3 +979,93 @@ Deno.test("the lease guard follows renewals, and refuses a write at the margin o
   abort.abort();
   assertThrows(() => guard.assertHeld(), RepositoryLeaseLostError);
 });
+
+// ---------------------------------------------------------------------------------------------
+// PR #1572 review regressions (Medium #13, Medium #11)
+// ---------------------------------------------------------------------------------------------
+
+seedTest(
+  "github: completing a seed that needs handout sync sets post_seed_handout_sync_pending atomically even if enqueue fails on the last retry",
+  {
+    provider: "github",
+    message: { retry_count: 5 },
+    enqueueHandoutSyncStatus: 500,
+    ...ending("completed", {
+      resultSha: "1".repeat(40),
+      plannedTreeSha: "2".repeat(40),
+      needsHandoutSync: true
+    })
+  },
+  (r) => {
+    const completion = r.updates.find((u) => u.body.status === "completed");
+    assert(completion, "a completion update was written");
+    assertEquals(completion.body.post_seed_handout_sync_pending, true);
+    assertEquals([r.outcome, r.job.status, r.job.post_seed_handout_sync_pending], ["dead_lettered", "completed", true]);
+    assertEquals(r.named("enqueue_post_seed_handout_sync").length, 1);
+    assertEquals(r.named("seed_worker_dead_letter").length, 1);
+    return Promise.resolve();
+  }
+);
+
+seedTest(
+  "github: completing a seed that does not need handout sync does not set post_seed_handout_sync_pending",
+  {
+    provider: "github",
+    ...ending("completed", {
+      resultSha: "1".repeat(40),
+      plannedTreeSha: "2".repeat(40),
+      needsHandoutSync: false
+    })
+  },
+  (r) => {
+    const completion = r.updates.find((u) => u.body.status === "completed");
+    assert(completion, "a completion update was written");
+    assertEquals(completion.body.post_seed_handout_sync_pending, undefined);
+    assertEquals(r.named("enqueue_post_seed_handout_sync"), []);
+    return Promise.resolve();
+  }
+);
+
+seedTest(
+  "grading: exhausting retries after reconciling a pr_opened seed dead-letters with failure details instead of acking pr_opened",
+  {
+    provider: "github",
+    job: { status: "pr_opened", trigger_submission: true, submission_dispatch_status: "not_requested" },
+    message: { retry_count: 5 },
+    ...ending("completed", {
+      resultSha: "1".repeat(40),
+      plannedTreeSha: "2".repeat(40),
+      needsHandoutSync: false
+    }),
+    grade: () => Promise.reject(new Error("grading reservation db timeout"))
+  },
+  (r) => {
+    assertEquals([r.outcome, r.job.status], ["dead_lettered", "completed"]);
+    assertEquals(r.named("seed_worker_ack"), []);
+    const [dead] = r.named("seed_worker_dead_letter");
+    assert(dead, "dead-letter RPC was called");
+    assertStringIncludes(String(dead.p_error), "grading reservation db timeout");
+    return Promise.resolve();
+  }
+);
+
+seedTest(
+  "github: worker discovering an already-closed unmerged seed PR persists pr_closed_without_merge=true",
+  {
+    provider: "github",
+    ...ending("failed", {
+      error: "Seed PR closed without merging",
+      pullRequest: { number: 42, url: "https://github.com/org/repo/pull/42" },
+      prClosedWithoutMerge: true,
+      needsHandoutSync: false
+    })
+  },
+  (r) => {
+    const failedUpdate = r.updates.find((u) => u.body.status === "failed");
+    assert(failedUpdate, "a failed update was written");
+    assertEquals(failedUpdate.body.pr_number, 42);
+    assertEquals(failedUpdate.body.pr_closed_without_merge, true);
+    assertEquals([r.outcome, r.job.status], ["failed", "failed"]);
+    return Promise.resolve();
+  }
+);

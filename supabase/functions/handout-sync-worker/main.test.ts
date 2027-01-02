@@ -1624,3 +1624,51 @@ Deno.test("readiness: Forgejo is asked who the worker is, with the worker's own 
   const e = await assertRejects(() => check(env, () => new Response("no", { status: 401 })).answer, Error);
   assertEquals([(e as Error & { status: number }).status, e.message.includes(SECRET)], [401, false]);
 });
+
+Deno.test("shutdown: losing sleep timers in Promise.race are cleared when sweep finishes early", async () => {
+  const workDir = await Deno.makeTempDir({ prefix: "hsw-timer-clean-" });
+  const liveTimers = new Map<unknown, { ms?: number; stack?: string }>();
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  globalThis.setTimeout = ((cb: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    const stack = new Error().stack?.split("\n").slice(1, 5).join(" | ");
+    let id: ReturnType<typeof setTimeout>;
+    id = origSetTimeout(() => {
+      liveTimers.delete(id);
+      cb(...args);
+    }, ms);
+    liveTimers.set(id, { ms, stack });
+    return id;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+    liveTimers.delete(id);
+    return origClearTimeout(id);
+  }) as typeof clearTimeout;
+  try {
+    const worker = new HandoutSyncWorker(
+      {
+        ...config(workDir),
+        visibilityTimeoutSeconds: 30,
+        heartbeatSeconds: 5,
+        rpcTimeoutMs: 10_000,
+        shutdownGraceSeconds: 10
+      },
+      {
+        fetch: () => Promise.resolve(Response.json([])),
+        assertGitRuntime: STUB_GIT_RUNTIME,
+        seedPullRequests: { everyMs: 60_000 }
+      }
+    );
+    await worker.start();
+    const running = worker.run();
+    await new Promise((resolve) => origSetTimeout(resolve, 100));
+    worker.stop();
+    await running;
+    assertEquals([...liveTimers.values()], [], "no timers should remain active after worker.run() settles");
+  } finally {
+    for (const id of liveTimers.keys()) origClearTimeout(id as number);
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    await Deno.remove(workDir, { recursive: true });
+  }
+});

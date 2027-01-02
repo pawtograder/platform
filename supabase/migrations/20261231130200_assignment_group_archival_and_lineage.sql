@@ -1,207 +1,13 @@
 -- Assignment group archival, stored repository slugs, and transactional leave, move and dissolution
--- (#1278, PR 1).
+-- (#1278, PR 1 — functions, triggers, views and policies).
 --
--- Design record: docs/adr/assignment-group-archival-and-lineage.md
--- (and docs/adr/group-split-grading-continuity.md, section 5, for the review deactivation fix).
---
--- What changes:
---   1. A group emptied after it has submissions, a due date exception, a transition or a fork of its
---      repository is archived (assignment_groups.archived_at) and keeps its repository, submissions and reviews. Its last
---      members are recorded in assignment_group_archive_snapshots, which only staff can read, because
---      every enrolled user can read assignment_groups. A group with none of those is deleted, as before.
---   2. An archived group's name can be used again. The repository name comes from repo_slug, which is
---      unique per assignment over active and archived groups, never changes, and is chosen by the
---      database.
---   3. Leaving a group and moving a student are one transaction each (leave_assignment_group,
---      instructor_move_student_between_groups). Leaving used to archive the repository of a group
---      whose submissions still referenced it.
---   4. Reviews and comments on an archived group's submissions are frozen. Grade targets come from the
---      snapshot, recomputation skips them, and release and bulk writers leave them out.
---   5. Joining a group no longer moves a student's review assignments onto an older individual
---      submission.
---   6. The upstream recorded for a fork (repositories.fork_upstream_repository) decides what it is created
---      from and synced with. When that repository is gone or failed, the fork is parked with an error; it
---      never falls back to a group that has the same name now.
---   7. Self-reviews are scheduled and reported for the student's current submission, and an archived
---      group's active submission does not change.
---
--- Lock order for group writers: the assignment (FOR SHARE), then its groups (FOR NO KEY UPDATE, by id),
--- then the group name advisory lock, then rows. A group that ends up empty is locked again FOR UPDATE by
--- dissolve_or_archive_empty_assignment_group. copy_groups_from_assignment first takes one advisory lock per
--- assignment, lowest id first.
---
--- Writers of reviews, comments and regrade requests, and functions that change a group's active submission,
--- take FOR KEY SHARE on the group. That conflicts with FOR UPDATE only, so they wait for archiving (and it
--- for them), but not for a join, a leave that keeps the group, or each other. A membership change locks the
--- group's review rows at commit; it must not hold FOR UPDATE on a group that stays, because a grader who
--- holds one of those rows could be waiting for the group.
---
--- Functions replaced here start from their newest body, named above each one.
+-- Schema columns/tables live in 20261231130000_assignment_group_archival_and_lineage_schema.sql,
+-- repositories indexes in 20261231130100_repositories_fork_upstream_indexes.sql,
+-- backfills in 20261231130300_assignment_group_archival_and_lineage_backfill.sql,
+-- assignment_groups unique indexes in 20261231130400_assignment_groups_slug_indexes.sql,
+-- and final NOT NULL / legacy constraint drop in 20261231130500_assignment_groups_finalize_constraints.sql.
 
--- ALTER TABLE takes ACCESS EXCLUSIVE locks. Fail after 5 seconds rather than queue every reader behind
--- this migration, as 20261224100000_assignment_groups_realtime.sql does.
 SET LOCAL lock_timeout = '5s';
-
--- ---------------------------------------------------------------------------------------------
--- 1. Columns and tables
--- ---------------------------------------------------------------------------------------------
-ALTER TABLE public.assignment_groups
-  ADD COLUMN IF NOT EXISTS archived_at timestamptz NULL,
-  ADD COLUMN IF NOT EXISTS archived_reason text NULL
-    CONSTRAINT assignment_groups_archived_reason_check
-    CHECK (archived_reason IN ('split', 'merged', 'dissolved', 'empty')),
-  ADD COLUMN IF NOT EXISTS repo_slug text NULL;
-
-COMMENT ON COLUMN public.assignment_groups.archived_at IS
-  'When the group was archived; NULL while it is active. Only the group lifecycle functions set it.';
-COMMENT ON COLUMN public.assignment_groups.repo_slug IS
-  'The part of the group''s repository name after "<course>-<assignment>-group-". Chosen by the database on insert (a supplied value is ignored), unique per assignment ignoring case, and never changed.';
-
-ALTER TABLE public.assignment_groups_members ALTER COLUMN added_by DROP NOT NULL;
-ALTER TABLE public.assignment_groups_members ADD COLUMN IF NOT EXISTS added_by_user_id uuid NULL;
-COMMENT ON COLUMN public.assignment_groups_members.added_by IS
-  'Profile of whoever added the member. NULL when that was a platform administrator with no profile in the class; see added_by_user_id.';
-COMMENT ON COLUMN public.assignment_groups_members.added_by_user_id IS
-  'auth.uid() of whoever added the member, set on insert.';
-
-ALTER TABLE public.repositories ADD COLUMN IF NOT EXISTS fork_upstream_repository text NULL;
-COMMENT ON COLUMN public.repositories.fork_upstream_repository IS
-  'owner/name of the repository this one was forked from. Handout syncs use it, so reusing the name of an archived upstream group does not change the upstream of an existing fork.';
--- For dissolve_or_archive_empty_assignment_group, which looks for forks of a group's repository.
-CREATE INDEX IF NOT EXISTS repositories_fork_upstream_lower_idx
-  ON public.repositories (lower(fork_upstream_repository)) WHERE fork_upstream_repository IS NOT NULL;
--- For lock_fork_upstream_group_on_repository_write, which looks up the upstream of every new fork.
-CREATE INDEX IF NOT EXISTS repositories_repository_lower_idx ON public.repositories (lower(repository));
-
-CREATE TABLE IF NOT EXISTS public.assignment_group_archive_snapshots (
-  assignment_group_id bigint PRIMARY KEY REFERENCES public.assignment_groups(id) ON DELETE NO ACTION,
-  class_id bigint NOT NULL REFERENCES public.classes(id) ON DELETE NO ACTION,
-  assignment_id bigint NOT NULL REFERENCES public.assignments(id) ON DELETE NO ACTION,
-  former_member_profile_ids uuid[] NOT NULL DEFAULT '{}',
-  archived_at timestamptz NOT NULL DEFAULT now(),
-  archived_reason text NOT NULL CHECK (archived_reason IN ('split', 'merged', 'dissolved', 'empty')),
-  actor_user_id uuid NULL,
-  created_at timestamptz NOT NULL DEFAULT now()
-);
-COMMENT ON TABLE public.assignment_group_archive_snapshots IS
-  'The members an archived group had when it was archived. Kept apart from assignment_groups, which every enrolled user can read.';
-CREATE INDEX IF NOT EXISTS idx_assignment_group_archive_snapshots_class_id
-  ON public.assignment_group_archive_snapshots (class_id);
-CREATE INDEX IF NOT EXISTS idx_assignment_group_archive_snapshots_assignment_id
-  ON public.assignment_group_archive_snapshots (assignment_id);
-
-CREATE TABLE IF NOT EXISTS public.assignment_group_transitions (
-  id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-  class_id bigint NOT NULL REFERENCES public.classes(id) ON DELETE NO ACTION,
-  assignment_id bigint NOT NULL REFERENCES public.assignments(id) ON DELETE NO ACTION,
-  client_transition_id uuid NULL,
-  request_fingerprint text NULL,
-  transition_type text NOT NULL
-    CHECK (transition_type IN ('split_to_individuals', 'split_to_groups', 'merge_to_group', 'move_with_import')),
-  actor_user_id uuid NOT NULL,
-  actor_profile_id uuid NULL REFERENCES public.profiles(id) ON DELETE NO ACTION,
-  source_group_ids bigint[] NOT NULL DEFAULT '{}',
-  target_group_ids bigint[] NOT NULL DEFAULT '{}',
-  affected_profile_ids uuid[] NOT NULL DEFAULT '{}',
-  snapshot_members jsonb NOT NULL DEFAULT '[]'::jsonb,
-  options jsonb NOT NULL DEFAULT '{}'::jsonb,
-  created_at timestamptz NOT NULL DEFAULT now()
-);
-COMMENT ON TABLE public.assignment_group_transitions IS
-  'One row per group split, merge or move with import: which groups it took students from and which it put them in.';
-CREATE UNIQUE INDEX IF NOT EXISTS unique_assignment_group_transitions_client_id
-  ON public.assignment_group_transitions (assignment_id, client_transition_id)
-  WHERE client_transition_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_assignment_group_transitions_class_id
-  ON public.assignment_group_transitions (class_id);
-CREATE INDEX IF NOT EXISTS idx_assignment_group_transitions_assignment_id
-  ON public.assignment_group_transitions (assignment_id);
-CREATE INDEX IF NOT EXISTS idx_assignment_group_transitions_actor_profile_id
-  ON public.assignment_group_transitions (actor_profile_id) WHERE actor_profile_id IS NOT NULL;
--- dissolve_or_archive_empty_assignment_group asks whether any transition names a group.
-CREATE INDEX IF NOT EXISTS idx_assignment_group_transitions_source_group_ids
-  ON public.assignment_group_transitions USING gin (source_group_ids);
-CREATE INDEX IF NOT EXISTS idx_assignment_group_transitions_target_group_ids
-  ON public.assignment_group_transitions USING gin (target_group_ids);
-
-ALTER TABLE public.assignment_group_archive_snapshots ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.assignment_group_transitions ENABLE ROW LEVEL SECURITY;
-
--- Read-only for clients. The default privileges in public grant everything.
-REVOKE ALL ON TABLE public.assignment_group_archive_snapshots, public.assignment_group_transitions FROM anon, authenticated;
-GRANT SELECT ON TABLE public.assignment_group_archive_snapshots, public.assignment_group_transitions TO authenticated;
-
-DROP POLICY IF EXISTS "Class staff and admins can view group archive snapshots" ON public.assignment_group_archive_snapshots;
-CREATE POLICY "Class staff and admins can view group archive snapshots"
-  ON public.assignment_group_archive_snapshots FOR SELECT TO authenticated
-  USING (
-    public.authorizeforclassgrader(class_id)
-    OR EXISTS (SELECT 1 FROM public.user_privileges WHERE user_id = auth.uid() AND role = 'admin')
-  );
-
-DROP POLICY IF EXISTS "Class staff and admins can view group transitions" ON public.assignment_group_transitions;
-CREATE POLICY "Class staff and admins can view group transitions"
-  ON public.assignment_group_transitions FOR SELECT TO authenticated
-  USING (
-    public.authorizeforclassgrader(class_id)
-    OR EXISTS (SELECT 1 FROM public.user_privileges WHERE user_id = auth.uid() AND role = 'admin')
-  );
-
--- Staff-channel broadcast, one message per class and statement, ids only. Past 10 rows it asks for a
--- reload, as broadcast_assignment_groups_statement does.
-CREATE OR REPLACE FUNCTION public.broadcast_assignment_group_transitions_statement()
-RETURNS trigger
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = ''
-AS $$
-DECLARE
-  v_class record;
-  v_payload jsonb;
-  MAX_IDS CONSTANT integer := 10;
-BEGIN
-  FOR v_class IN
-    SELECT c.class_id, array_agg(c.id ORDER BY c.id) AS row_ids
-    FROM changed_rows c
-    GROUP BY c.class_id
-  LOOP
-    v_payload := jsonb_build_object(
-      'type', 'table_change',
-      'operation', TG_OP,
-      'table', 'assignment_group_transitions',
-      'class_id', v_class.class_id,
-      'target_audience', 'staff',
-      'affected_count', cardinality(v_class.row_ids),
-      'requires_refetch', false,
-      'timestamp', now()
-    );
-    IF cardinality(v_class.row_ids) > MAX_IDS THEN
-      v_payload := v_payload || jsonb_build_object('operation', 'BULK_UPDATE', 'requires_refetch', true);
-    ELSE
-      v_payload := v_payload || jsonb_build_object('row_ids', v_class.row_ids);
-    END IF;
-    PERFORM public.safe_broadcast(v_payload, 'broadcast', 'class:' || v_class.class_id || ':staff', true);
-  END LOOP;
-  RETURN NULL;
-END;
-$$;
-REVOKE ALL ON FUNCTION public.broadcast_assignment_group_transitions_statement() FROM PUBLIC, anon, authenticated;
-
-DROP TRIGGER IF EXISTS broadcast_assignment_group_transitions_insert ON public.assignment_group_transitions;
-CREATE TRIGGER broadcast_assignment_group_transitions_insert
-  AFTER INSERT ON public.assignment_group_transitions
-  REFERENCING NEW TABLE AS changed_rows
-  FOR EACH STATEMENT EXECUTE FUNCTION public.broadcast_assignment_group_transitions_statement();
-DROP TRIGGER IF EXISTS broadcast_assignment_group_transitions_update ON public.assignment_group_transitions;
-CREATE TRIGGER broadcast_assignment_group_transitions_update
-  AFTER UPDATE ON public.assignment_group_transitions
-  REFERENCING NEW TABLE AS changed_rows
-  FOR EACH STATEMENT EXECUTE FUNCTION public.broadcast_assignment_group_transitions_statement();
-DROP TRIGGER IF EXISTS broadcast_assignment_group_transitions_delete ON public.assignment_group_transitions;
-CREATE TRIGGER broadcast_assignment_group_transitions_delete
-  AFTER DELETE ON public.assignment_group_transitions
-  REFERENCING OLD TABLE AS changed_rows
-  FOR EACH STATEMENT EXECUTE FUNCTION public.broadcast_assignment_group_transitions_statement();
 
 -- ---------------------------------------------------------------------------------------------
 -- 2. Repository slugs
@@ -322,192 +128,6 @@ $$;
 REVOKE ALL ON FUNCTION public.allocate_assignment_group_repo_slug(bigint, bigint, text) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.allocate_assignment_group_repo_slug(bigint, bigint, text) TO service_role;
 
--- Backfill. The row triggers on assignment_groups run repository creation for the whole assignment on
--- every update, which must not happen for every group in history. ALTER TABLE above already holds the
--- table's strongest lock, and the triggers come back in this transaction.
-ALTER TABLE public.assignment_groups DISABLE TRIGGER USER;
-
--- Pass 1: groups that have a repository keep its name. This runs for every group before pass 2, so a
--- group without a repository cannot take a name that a later group's repository already has. Within an
--- assignment, repositories known to exist go first: a row whose repository was never created must not take
--- the name from one that was.
-DO $$
-DECLARE
-  r record;
-  v_prefix text;
-  v_repo_name text;
-  v_slug text;
-BEGIN
-  FOR r IN
-    SELECT ag.id, ag.assignment_id, ag.name, repo.repository, c.slug AS course_slug, a.slug AS assignment_slug
-    FROM public.assignment_groups ag
-    JOIN public.assignments a ON a.id = ag.assignment_id
-    JOIN public.classes c ON c.id = a.class_id
-    JOIN LATERAL (
-      SELECT rp.id, rp.repository,
-             -- synced_repo_sha is written once the repository has a commit.
-             CASE WHEN rp.is_github_ready THEN 0 WHEN rp.synced_repo_sha IS NOT NULL THEN 1
-                  WHEN rp.creation_error IS NULL THEN 2 ELSE 3 END AS certainty
-      FROM public.repositories rp
-      WHERE rp.assignment_group_id = ag.id AND rp.repository IS NOT NULL
-      ORDER BY certainty, rp.id
-      LIMIT 1
-    ) repo ON true
-    WHERE ag.repo_slug IS NULL
-    ORDER BY ag.assignment_id, repo.certainty, ag.id
-  LOOP
-    v_prefix := coalesce(r.course_slug, '') || '-' || coalesce(r.assignment_slug, '') || '-group-';
-    v_repo_name := substring(r.repository from position('/' in r.repository) + 1);
-    -- Forgejo names are stored in lower case, so compare the prefix without case.
-    IF lower(left(v_repo_name, length(v_prefix))) = lower(v_prefix) THEN
-      v_slug := substr(v_repo_name, length(v_prefix) + 1);
-    ELSE
-      -- The course or assignment slug changed after the repository was created. The slug is what follows
-      -- '-group-'. When that occurs more than once, either the old prefix or the group name contains it. The
-      -- group's own name decides if it matches one of the endings; otherwise keep the longest one, which
-      -- loses nothing from the group's name.
-      SELECT e.ending INTO v_slug
-      FROM (
-        SELECT substr(v_repo_name, p.pos + length('-group-')) AS ending, p.pos
-        FROM generate_series(1, length(v_repo_name)) AS p(pos)
-        WHERE substr(v_repo_name, p.pos, length('-group-')) = '-group-'
-      ) e
-      WHERE e.ending <> ''
-      ORDER BY (lower(e.ending) = lower(public.try_sanitize_repo_name_component(r.name))) DESC NULLS LAST, e.pos
-      LIMIT 1;
-      IF (length(v_repo_name) - length(replace(v_repo_name, '-group-', ''))) > length('-group-') THEN
-        RAISE WARNING 'Group % (id %) on assignment %: repository % contains "-group-" more than once; using "%" as its slug',
-          r.name, r.id, r.assignment_id, r.repository, v_slug;
-      END IF;
-    END IF;
-    IF coalesce(v_slug, '') = '' THEN
-      CONTINUE;
-    END IF;
-    -- Two old rows can differ only by case when the second repository never got created.
-    IF EXISTS (SELECT 1 FROM public.assignment_groups o
-               WHERE o.assignment_id = r.assignment_id AND lower(o.repo_slug) = lower(v_slug)) THEN
-      RAISE WARNING 'Group % (id %) on assignment %: repository % has the same slug as another group''s; choosing a new slug',
-        r.name, r.id, r.assignment_id, r.repository;
-      CONTINUE;
-    END IF;
-    -- The existing repository keeps its own name either way; a new one could not be created under this one.
-    IF length(v_prefix) + length(v_slug) > 100 THEN
-      RAISE WARNING 'Group % (id %) on assignment %: slug "%" from repository % is too long for the current course and assignment slugs',
-        r.name, r.id, r.assignment_id, v_slug, r.repository;
-    END IF;
-    UPDATE public.assignment_groups SET repo_slug = v_slug WHERE id = r.id;
-  END LOOP;
-END;
-$$;
-
--- Pass 2: everything else.
-DO $$
-DECLARE
-  r record;
-  v_slug text;
-  v_counter integer;
-BEGIN
-  FOR r IN
-    SELECT ag.id, ag.assignment_id, ag.name
-    FROM public.assignment_groups ag
-    WHERE ag.repo_slug IS NULL
-    ORDER BY ag.assignment_id, ag.id
-  LOOP
-    BEGIN
-      v_slug := public.allocate_assignment_group_repo_slug(r.assignment_id, r.id, r.name);
-    EXCEPTION WHEN check_violation THEN
-      -- The course and assignment slugs leave no room for a name. No repository could be created for this
-      -- group before either; do not fail the deploy over it. Another group can be called "group-<this id>".
-      RAISE WARNING 'Group % (id %): %', r.name, r.id, SQLERRM;
-      v_slug := 'group-' || r.id::text;
-      v_counter := 0;
-      WHILE EXISTS (SELECT 1 FROM public.assignment_groups o
-                    WHERE o.assignment_id = r.assignment_id AND o.id <> r.id AND lower(o.repo_slug) = v_slug) LOOP
-        v_counter := v_counter + 1;
-        v_slug := 'group-' || r.id::text || '-' || v_counter::text;
-      END LOOP;
-    END;
-    UPDATE public.assignment_groups SET repo_slug = v_slug WHERE id = r.id;
-  END LOOP;
-END;
-$$;
-
--- Existing forks: the upstream that name matching resolves to today, before any name is reused. Handout syncs
--- already use that match, so this does not change where a fork's updates come from. A group renamed on one of
--- the two assignments matches nothing. Its upstream stays NULL (unknown) rather than guessed, and is looked up
--- by name when it is next needed.
-UPDATE public.repositories r
-SET fork_upstream_repository = up.repository
-FROM public.assignments a,
-     public.assignment_groups this_ag,
-     public.assignment_groups prior_ag,
-     public.repositories up
-WHERE a.id = r.assignment_id AND a.repo_mode = 'fork_from_prior_assignment'
-  AND r.fork_upstream_repository IS NULL
-  AND this_ag.id = r.assignment_group_id
-  AND prior_ag.assignment_id = a.source_assignment_id AND prior_ag.name = this_ag.name
-  AND up.assignment_id = a.source_assignment_id AND up.assignment_group_id = prior_ag.id;
-
-UPDATE public.repositories r
-SET fork_upstream_repository = up.repository
-FROM public.assignments a, public.repositories up
-WHERE a.id = r.assignment_id AND a.repo_mode = 'fork_from_prior_assignment'
-  AND r.fork_upstream_repository IS NULL
-  AND r.assignment_group_id IS NULL
-  AND up.assignment_id = a.source_assignment_id AND up.profile_id = r.profile_id;
-
--- Groups already empty that hold submissions or due date exceptions are archived. Their members come
--- from the audit log: everyone whose membership was deleted while the log still covers it.
-WITH emptied AS (
-  UPDATE public.assignment_groups ag
-  SET archived_at = now(), archived_reason = 'empty'
-  WHERE ag.archived_at IS NULL
-    AND NOT EXISTS (SELECT 1 FROM public.assignment_groups_members m WHERE m.assignment_group_id = ag.id)
-    AND (
-      EXISTS (SELECT 1 FROM public.submissions s WHERE s.assignment_group_id = ag.id)
-      OR EXISTS (SELECT 1 FROM public.submissions s JOIN public.repositories r ON r.id = s.repository_id
-                 WHERE r.assignment_group_id = ag.id)
-      OR EXISTS (SELECT 1 FROM public.assignment_due_date_exceptions e WHERE e.assignment_group_id = ag.id)
-    )
-  RETURNING ag.id, ag.class_id, ag.assignment_id, ag.archived_at
-), departed AS (
-  SELECT (au.old->>'assignment_group_id')::bigint AS assignment_group_id,
-         array_agg(DISTINCT p.id ORDER BY p.id) AS profile_ids
-  FROM public.audit au
-  JOIN public.profiles p ON p.id = (au.old->>'profile_id')::uuid
-  WHERE au.class_id IN (SELECT e.class_id FROM emptied e)
-    AND au."table" = 'assignment_groups_members'
-    AND au.old IS NOT NULL AND au.new IS NULL
-    AND (au.old->>'assignment_group_id')::bigint IN (SELECT e.id FROM emptied e)
-  GROUP BY 1
-)
-INSERT INTO public.assignment_group_archive_snapshots
-  (assignment_group_id, class_id, assignment_id, former_member_profile_ids, archived_at, archived_reason)
-SELECT e.id, e.class_id, e.assignment_id, coalesce(d.profile_ids, '{}'::uuid[]), e.archived_at, 'empty'
-FROM emptied e
-LEFT JOIN departed d ON d.assignment_group_id = e.id
-ON CONFLICT (assignment_group_id) DO NOTHING;
-
-ALTER TABLE public.assignment_groups ENABLE TRIGGER USER;
-
-ALTER TABLE public.assignment_groups ALTER COLUMN repo_slug SET NOT NULL;
--- The trigger below always replaces this. The default only makes the column optional for inserts in the
--- generated TypeScript types.
-ALTER TABLE public.assignment_groups ALTER COLUMN repo_slug SET DEFAULT '';
-
--- Names are unique among active groups only.
-ALTER TABLE public.assignment_groups DROP CONSTRAINT IF EXISTS unique_assignment_group_name;
-DROP INDEX IF EXISTS public.unique_assignment_group_name;
-DROP INDEX IF EXISTS public.unique_assignment_groups_name_assignment_id;
-CREATE UNIQUE INDEX IF NOT EXISTS unique_active_assignment_group_name
-  ON public.assignment_groups (assignment_id, name) WHERE archived_at IS NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS unique_active_assignment_group_name_lower
-  ON public.assignment_groups (assignment_id, lower(name)) WHERE archived_at IS NULL;
--- After the name indexes: Postgres checks unique indexes in the order they were created, so inserting a
--- duplicate name reports the name and not the slug.
-CREATE UNIQUE INDEX IF NOT EXISTS unique_assignment_group_repo_slug_lower
-  ON public.assignment_groups (assignment_id, lower(repo_slug));
-
 -- validate_assignment_group_name: from 20260816120000_bound_repo_creation_retries.sql. It now also
 -- chooses repo_slug on insert, for every assignment, and compares names with active groups only.
 CREATE OR REPLACE FUNCTION public.validate_assignment_group_name()
@@ -620,7 +240,8 @@ BEGIN
     RAISE EXCEPTION 'group % can''t move to another assignment or class', OLD.id
       USING ERRCODE = 'insufficient_privilege';
   END IF;
-  IF NEW.repo_slug IS DISTINCT FROM OLD.repo_slug THEN
+  IF NEW.repo_slug IS DISTINCT FROM OLD.repo_slug
+     AND NOT (OLD.repo_slug IS NULL AND v_lifecycle_write) THEN
     RAISE EXCEPTION 'the repository slug of group % can''t change', OLD.id
       USING ERRCODE = 'insufficient_privilege';
   END IF;
@@ -726,10 +347,8 @@ CREATE TRIGGER assignment_group_join_request_require_active_group
   BEFORE INSERT OR UPDATE ON public.assignment_group_join_request
   FOR EACH ROW EXECUTE FUNCTION public.assignment_group_requests_require_active_group();
 
--- Whether a submission's group is archived, for reads and filters. It reads the statement's snapshot, so a
--- writer that depends on the answer uses _lock_submission_group_is_archived instead. SECURITY DEFINER, because
--- the caller may not be allowed to see the submission. Clients need EXECUTE: the release functions run as them.
-CREATE OR REPLACE FUNCTION public._submission_in_archived_group(p_submission_id bigint)
+-- Internal (service_role / SECURITY DEFINER only) archive-status helpers. Not granted to authenticated.
+CREATE OR REPLACE FUNCTION public._submission_in_archived_group_internal(p_submission_id bigint)
 RETURNS boolean
 LANGUAGE sql
 STABLE
@@ -742,13 +361,10 @@ AS $$
     WHERE s.id = p_submission_id AND ag.archived_at IS NOT NULL
   );
 $$;
-REVOKE ALL ON FUNCTION public._submission_in_archived_group(bigint) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public._submission_in_archived_group(bigint) TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public._submission_in_archived_group_internal(bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._submission_in_archived_group_internal(bigint) TO service_role;
 
--- The same answer for a writer: locks the group first, so archiving it waits for this transaction, or this
--- waits for the archiving and then sees it. Taking the lock returns the newest version of the group's row, not
--- the one in the statement's snapshot. VOLATILE, because a STABLE function cannot lock rows.
-CREATE OR REPLACE FUNCTION public._lock_submission_group_is_archived(p_submission_id bigint)
+CREATE OR REPLACE FUNCTION public._lock_submission_group_is_archived_internal(p_submission_id bigint)
 RETURNS boolean
 LANGUAGE plpgsql
 VOLATILE
@@ -766,13 +382,10 @@ BEGIN
   RETURN v_archived_at IS NOT NULL;
 END;
 $$;
-REVOKE ALL ON FUNCTION public._lock_submission_group_is_archived(bigint) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public._lock_submission_group_is_archived(bigint) TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public._lock_submission_group_is_archived_internal(bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._lock_submission_group_is_archived_internal(bigint) TO service_role;
 
--- For a statement that writes the reviews of many groups: takes the same lock on every active group of the
--- assignment, by id, before any review row is locked. The statement that follows then skips the groups that
--- were archived meanwhile, instead of failing on one of them halfway.
-CREATE OR REPLACE FUNCTION public._lock_assignment_groups_for_review_write(p_assignment_id bigint)
+CREATE OR REPLACE FUNCTION public._lock_assignment_groups_for_review_write_internal(p_assignment_id bigint)
 RETURNS void
 LANGUAGE sql
 VOLATILE
@@ -783,6 +396,132 @@ AS $$
   WHERE ag.assignment_id = p_assignment_id AND ag.archived_at IS NULL
   ORDER BY ag.id
   FOR KEY SHARE;
+$$;
+REVOKE ALL ON FUNCTION public._lock_assignment_groups_for_review_write_internal(bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._lock_assignment_groups_for_review_write_internal(bigint) TO service_role;
+
+-- Whether a submission's group is archived, for reads and filters. It reads the statement's snapshot, so a
+-- writer that depends on the answer uses _lock_submission_group_is_archived instead. SECURITY DEFINER, because
+-- authorized callers (e.g. a review assignee or former archived-group member) may not pass every underlying
+-- RLS check. Authenticated callers are gated to submissions they are authorized to read or review, so direct
+-- PostgREST calls cannot probe arbitrary submission IDs.
+CREATE OR REPLACE FUNCTION public._submission_in_archived_group(p_submission_id bigint)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_class_id bigint;
+BEGIN
+  IF p_submission_id IS NULL THEN
+    RETURN false;
+  END IF;
+  IF auth.uid() IS NOT NULL THEN
+    SELECT s.class_id INTO v_class_id FROM public.submissions s WHERE s.id = p_submission_id;
+    IF NOT (
+      (v_class_id IS NOT NULL AND public.authorize_for_submission(p_submission_id))
+      OR EXISTS (
+        SELECT 1 FROM public.user_privileges up
+        WHERE up.user_id = auth.uid()
+          AND (up.role = 'admin' OR (v_class_id IS NOT NULL AND up.class_id = v_class_id AND up.role IN ('instructor', 'grader')))
+      )
+      OR (v_class_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM public.review_assignments ra
+        JOIN public.user_roles ur ON ur.private_profile_id = ra.assignee_profile_id AND ur.class_id = ra.class_id
+        WHERE ra.submission_id = p_submission_id AND ur.user_id = auth.uid() AND NOT ur.disabled
+      ))
+      OR (v_class_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM public.submissions s
+        JOIN public.assignment_group_archive_snapshots sn ON sn.assignment_group_id = s.assignment_group_id
+        JOIN public.user_roles ur ON ur.class_id = sn.class_id AND ur.user_id = auth.uid()
+          AND ur.private_profile_id = ANY (sn.former_member_profile_ids)
+        WHERE s.id = p_submission_id
+      ))
+    ) THEN
+      RAISE EXCEPTION 'Insufficient privilege' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+  END IF;
+  RETURN public._submission_in_archived_group_internal(p_submission_id);
+END;
+$$;
+REVOKE ALL ON FUNCTION public._submission_in_archived_group(bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._submission_in_archived_group(bigint) TO authenticated, service_role;
+
+-- The same answer for a writer: locks the group first, so archiving it waits for this transaction, or this
+-- waits for the archiving and then sees it. Taking the lock returns the newest version of the group's row, not
+-- the one in the statement's snapshot. VOLATILE, because a STABLE function cannot lock rows.
+-- Authenticated callers are authorized BEFORE acquiring FOR KEY SHARE so direct calls cannot lock arbitrary groups.
+CREATE OR REPLACE FUNCTION public._lock_submission_group_is_archived(p_submission_id bigint)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_class_id bigint;
+BEGIN
+  IF p_submission_id IS NULL THEN
+    RETURN false;
+  END IF;
+  IF auth.uid() IS NOT NULL THEN
+    SELECT s.class_id INTO v_class_id FROM public.submissions s WHERE s.id = p_submission_id;
+    IF NOT (
+      (v_class_id IS NOT NULL AND public.authorize_for_submission(p_submission_id))
+      OR EXISTS (
+        SELECT 1 FROM public.user_privileges up
+        WHERE up.user_id = auth.uid()
+          AND (up.role = 'admin' OR (v_class_id IS NOT NULL AND up.class_id = v_class_id AND up.role IN ('instructor', 'grader')))
+      )
+      OR (v_class_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM public.review_assignments ra
+        JOIN public.user_roles ur ON ur.private_profile_id = ra.assignee_profile_id AND ur.class_id = ra.class_id
+        WHERE ra.submission_id = p_submission_id AND ur.user_id = auth.uid() AND NOT ur.disabled
+      ))
+      OR (v_class_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM public.submissions s
+        JOIN public.assignment_group_archive_snapshots sn ON sn.assignment_group_id = s.assignment_group_id
+        JOIN public.user_roles ur ON ur.class_id = sn.class_id AND ur.user_id = auth.uid()
+          AND ur.private_profile_id = ANY (sn.former_member_profile_ids)
+        WHERE s.id = p_submission_id
+      ))
+    ) THEN
+      RAISE EXCEPTION 'Insufficient privilege' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+  END IF;
+  RETURN public._lock_submission_group_is_archived_internal(p_submission_id);
+END;
+$$;
+REVOKE ALL ON FUNCTION public._lock_submission_group_is_archived(bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._lock_submission_group_is_archived(bigint) TO authenticated, service_role;
+
+-- For a statement that writes the reviews of many groups: takes the same lock on every active group of the
+-- assignment, by id, before any review row is locked. The statement that follows then skips the groups that
+-- were archived meanwhile, instead of failing on one of them halfway.
+-- Authenticated callers must be class staff (grader/instructor) or platform admin BEFORE taking row locks.
+CREATE OR REPLACE FUNCTION public._lock_assignment_groups_for_review_write(p_assignment_id bigint)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  IF p_assignment_id IS NULL THEN
+    RETURN;
+  END IF;
+  IF auth.uid() IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM public.user_privileges up
+    LEFT JOIN public.assignments a ON a.id = p_assignment_id
+    WHERE up.user_id = auth.uid()
+      AND (up.role = 'admin' OR (a.id IS NOT NULL AND up.class_id = a.class_id AND up.role IN ('instructor', 'grader')))
+  ) THEN
+    RAISE EXCEPTION 'Insufficient privilege' USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  PERFORM public._lock_assignment_groups_for_review_write_internal(p_assignment_id);
+END;
 $$;
 REVOKE ALL ON FUNCTION public._lock_assignment_groups_for_review_write(bigint) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public._lock_assignment_groups_for_review_write(bigint) TO authenticated, service_role;
@@ -799,13 +538,23 @@ AS $$
 DECLARE
   v_archived boolean;
 BEGIN
-  v_archived := CASE TG_OP
-    WHEN 'INSERT' THEN public._lock_submission_group_is_archived(NEW.submission_id)
-    WHEN 'DELETE' THEN public._lock_submission_group_is_archived(OLD.submission_id)
-    ELSE public._lock_submission_group_is_archived(OLD.submission_id)
-         OR (NEW.submission_id IS DISTINCT FROM OLD.submission_id
-             AND public._lock_submission_group_is_archived(NEW.submission_id))
-  END;
+  IF current_user NOT IN ('anon', 'authenticated') THEN
+    v_archived := CASE TG_OP
+      WHEN 'INSERT' THEN public._lock_submission_group_is_archived_internal(NEW.submission_id)
+      WHEN 'DELETE' THEN public._lock_submission_group_is_archived_internal(OLD.submission_id)
+      ELSE public._lock_submission_group_is_archived_internal(OLD.submission_id)
+           OR (NEW.submission_id IS DISTINCT FROM OLD.submission_id
+               AND public._lock_submission_group_is_archived_internal(NEW.submission_id))
+    END;
+  ELSE
+    v_archived := CASE TG_OP
+      WHEN 'INSERT' THEN public._lock_submission_group_is_archived(NEW.submission_id)
+      WHEN 'DELETE' THEN public._lock_submission_group_is_archived(OLD.submission_id)
+      ELSE public._lock_submission_group_is_archived(OLD.submission_id)
+           OR (NEW.submission_id IS DISTINCT FROM OLD.submission_id
+               AND public._lock_submission_group_is_archived(NEW.submission_id))
+    END;
+  END IF;
   IF v_archived
      AND NOT (coalesce(current_setting('pawtograder.allow_archived_review_delete', true), '') = 'on'
               AND current_user NOT IN ('anon', 'authenticated', 'service_role', 'authenticator'))
@@ -1073,36 +822,6 @@ END;
 $$;
 REVOKE ALL ON FUNCTION public.dissolve_or_archive_empty_assignment_group(bigint, text, uuid[], uuid) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.dissolve_or_archive_empty_assignment_group(bigint, text, uuid[], uuid) TO service_role;
-
--- The groups the backfill in section 2 archived get what the function above does for a group it archives:
--- pending invitations and requests are removed, and their former members lose access to the repository. It
--- runs here because the helpers are defined above. A group whose departed members the audit log no longer
--- covers has nobody to name to Forgejo; GitHub gets an empty list, which removes every student.
-DO $$
-DECLARE
-  r record;
-BEGIN
-  FOR r IN
-    SELECT snap.assignment_group_id, snap.former_member_profile_ids
-    FROM public.assignment_group_archive_snapshots snap
-    -- Written by this transaction.
-    WHERE snap.created_at = now() AND snap.archived_reason = 'empty'
-    ORDER BY snap.assignment_group_id
-  LOOP
-    DELETE FROM public.assignment_group_invitations WHERE assignment_group_id = r.assignment_group_id;
-    DELETE FROM public.assignment_group_join_request
-    WHERE assignment_group_id = r.assignment_group_id AND status = 'pending';
-    PERFORM public._sync_assignment_group_repo_permissions(
-      r.assignment_group_id, 'archive-group-backfill-' || r.assignment_group_id::text
-    );
-    IF cardinality(r.former_member_profile_ids) > 0 THEN
-      PERFORM public.forgejo_group_members_left(
-        array_fill(r.assignment_group_id, ARRAY[cardinality(r.former_member_profile_ids)]), r.former_member_profile_ids
-      );
-    END IF;
-  END LOOP;
-END;
-$$;
 
 -- The body both leave functions share, without authorization. NULL when the membership is gone.
 CREATE OR REPLACE FUNCTION public._leave_assignment_group(p_membership_id bigint, p_actor_user_id uuid)
@@ -1611,9 +1330,9 @@ BEGIN
   IF p_new_group_id IS NOT NULL THEN
     IF NOT EXISTS (
       SELECT 1 FROM public.user_roles ur
-      WHERE ur.private_profile_id = p_profile_id AND ur.class_id = p_class_id AND NOT ur.disabled
+      WHERE ur.private_profile_id = p_profile_id AND ur.class_id = p_class_id AND ur.role = 'student' AND NOT ur.disabled
     ) THEN
-      RAISE EXCEPTION 'Profile % is not active in class %', p_profile_id, p_class_id USING ERRCODE = 'invalid_parameter_value';
+      RAISE EXCEPTION 'Profile % is not an active student in class %', p_profile_id, p_class_id USING ERRCODE = 'invalid_parameter_value';
     END IF;
     IF EXISTS (SELECT 1 FROM public.assignment_groups_members m
                WHERE m.assignment_id = p_assignment_id AND m.profile_id = p_profile_id) THEN
@@ -2239,13 +1958,48 @@ BEGIN
   DO UPDATE SET mentor_profile_id = EXCLUDED.mentor_profile_id;
 
   -- Submissions are left alone: a member has no active individual submission, and joining deactivates one
-  -- (trg_deactivate_individual_on_group_join).
-  DELETE FROM assignment_groups_members
-  WHERE assignment_id = p_target_assignment_id
-    AND class_id = p_class_id;
+  -- (trg_deactivate_individual_on_group_join). Diff memberships so unchanged rows are neither deleted nor
+  -- re-inserted, avoiding spurious seed-job cancellations or lease conflicts on identical re-copies.
+  WITH desired AS (
+    SELECT
+      sm.profile_id,
+      tg.id AS assignment_group_id
+    FROM assignment_groups_members sm
+    JOIN assignment_groups sg ON sg.id = sm.assignment_group_id
+    JOIN assignment_groups tg ON tg.name = sg.name
+      AND tg.assignment_id = p_target_assignment_id
+      AND tg.class_id = p_class_id
+      AND tg.archived_at IS NULL
+    WHERE sm.assignment_id = p_source_assignment_id
+      AND sm.class_id = p_class_id
+      AND sg.archived_at IS NULL
+  )
+  DELETE FROM assignment_groups_members m
+  WHERE m.assignment_id = p_target_assignment_id
+    AND m.class_id = p_class_id
+    AND NOT EXISTS (
+      SELECT 1
+      FROM desired d
+      WHERE d.profile_id = m.profile_id
+        AND d.assignment_group_id = m.assignment_group_id
+    );
   GET DIAGNOSTICS v_memberships_removed = ROW_COUNT;
 
-  WITH inserted_members AS (
+  WITH desired AS (
+    SELECT
+      sm.profile_id,
+      tg.id AS assignment_group_id
+    FROM assignment_groups_members sm
+    JOIN assignment_groups sg ON sg.id = sm.assignment_group_id
+    JOIN assignment_groups tg ON tg.name = sg.name
+      AND tg.assignment_id = p_target_assignment_id
+      AND tg.class_id = p_class_id
+      AND tg.archived_at IS NULL
+    WHERE sm.assignment_id = p_source_assignment_id
+      AND sm.class_id = p_class_id
+      AND sg.archived_at IS NULL
+  ),
+  inserted_members AS (
     INSERT INTO assignment_groups_members (
       assignment_id,
       class_id,
@@ -2257,24 +2011,18 @@ BEGIN
     SELECT
       p_target_assignment_id,
       p_class_id,
-      sm.profile_id,
-      tg.id,
+      d.profile_id,
+      d.assignment_group_id,
       v_caller_profile_id,
       auth.uid()
-    FROM assignment_groups_members sm
-    JOIN assignment_groups sg ON sg.id = sm.assignment_group_id
-    JOIN assignment_groups tg ON tg.name = sg.name
-      AND tg.assignment_id = p_target_assignment_id
-      AND tg.class_id = p_class_id
-      AND tg.archived_at IS NULL
-    WHERE sm.assignment_id = p_source_assignment_id
-      AND sm.class_id = p_class_id
-      AND sg.archived_at IS NULL
-    ON CONFLICT (assignment_id, profile_id)
-    DO UPDATE SET
-      assignment_group_id = EXCLUDED.assignment_group_id,
-      added_by = EXCLUDED.added_by,
-      added_by_user_id = EXCLUDED.added_by_user_id
+    FROM desired d
+    WHERE NOT EXISTS (
+      SELECT 1
+      FROM assignment_groups_members existing
+      WHERE existing.assignment_id = p_target_assignment_id
+        AND existing.profile_id = d.profile_id
+        AND existing.assignment_group_id = d.assignment_group_id
+    )
     RETURNING id
   )
   SELECT COUNT(*) INTO v_members_copied FROM inserted_members;
@@ -2581,7 +2329,7 @@ BEGIN
   END IF;
 
   -- An archived group's scores stay as they were when it was archived, also when the rubric changes later.
-  IF public._submission_in_archived_group(v_submission_id) THEN
+  IF public._submission_in_archived_group_internal(v_submission_id) THEN
     RETURN;
   END IF;
 
@@ -3037,6 +2785,7 @@ AS $function$
 DECLARE
     new_active_submission_id bigint;
     successor_is_active boolean := false;
+    v_movable_ra_ids bigint[] := '{}'::bigint[];
     moved_rubric_ids bigint[] := '{}'::bigint[];
     blocking_conflicts_count integer := 0;
     deleted_conflicting_assignments integer := 0;
@@ -3052,7 +2801,7 @@ BEGIN
         -- non-staged submission to support out-of-order activation/deactivation flows.
         IF OLD.assignment_group_id IS NOT NULL THEN
             -- An archived group's reviews stay on the submission they were written for.
-            IF public._lock_submission_group_is_archived(OLD.id) THEN
+            IF public._lock_submission_group_is_archived_internal(OLD.id) THEN
                 RETURN NEW;
             END IF;
 
@@ -3111,10 +2860,33 @@ BEGIN
         END IF;
 
         IF new_active_submission_id IS NOT NULL THEN
+            -- Exclude self-review assignments whose assignee is no longer a member of OLD.assignment_group_id
+            -- (e.g. a student who left in a partial split): their completed or in-progress self-review stays
+            -- on the submission they participated in instead of moving to the remaining group's later work.
+            SELECT COALESCE(array_agg(ra.id), '{}'::bigint[])
+            INTO v_movable_ra_ids
+            FROM public.review_assignments ra
+            JOIN public.rubrics rub ON rub.id = ra.rubric_id
+            WHERE ra.submission_id = OLD.id
+              AND NOT (
+                  OLD.assignment_group_id IS NOT NULL
+                  AND rub.review_round = 'self-review'
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM public.assignment_groups_members agm
+                      WHERE agm.assignment_group_id = OLD.assignment_group_id
+                        AND agm.profile_id = ra.assignee_profile_id
+                  )
+              );
+
+            IF COALESCE(array_length(v_movable_ra_ids, 1), 0) = 0 THEN
+                RETURN NEW;
+            END IF;
+
             SELECT COALESCE(array_agg(DISTINCT ra.rubric_id), '{}'::bigint[])
             INTO moved_rubric_ids
             FROM public.review_assignments ra
-            WHERE ra.submission_id = OLD.id;
+            WHERE ra.id = ANY(v_movable_ra_ids);
 
             INSERT INTO public.submission_reviews (
                 submission_id,
@@ -3134,7 +2906,7 @@ BEGIN
                 0,
                 0
             FROM public.review_assignments ra
-            WHERE ra.submission_id = OLD.id
+            WHERE ra.id = ANY(v_movable_ra_ids)
             ON CONFLICT (submission_id, rubric_id) DO NOTHING;
 
             SELECT COUNT(*)
@@ -3144,7 +2916,7 @@ BEGIN
               AND EXISTS (
                   SELECT 1
                   FROM public.review_assignments ra_old
-                  WHERE ra_old.submission_id = OLD.id
+                  WHERE ra_old.id = ANY(v_movable_ra_ids)
                     AND ra_old.assignee_profile_id = ra_target.assignee_profile_id
                     AND ra_old.rubric_id = ra_target.rubric_id
               )
@@ -3204,7 +2976,7 @@ BEGIN
               AND EXISTS (
                   SELECT 1
                   FROM public.review_assignments ra_old
-                  WHERE ra_old.submission_id = OLD.id
+                  WHERE ra_old.id = ANY(v_movable_ra_ids)
                     AND ra_old.assignee_profile_id = ra_target.assignee_profile_id
                     AND ra_old.rubric_id = ra_target.rubric_id
               );
@@ -3214,14 +2986,13 @@ BEGIN
             SET submission_id = new_active_submission_id,
                 completed_at = NULL,
                 completed_by = NULL
-            WHERE submission_id = OLD.id;
+            WHERE id = ANY(v_movable_ra_ids);
             GET DIAGNOSTICS updated_assignments_count = ROW_COUNT;
 
             UPDATE public.review_assignments AS ra
             SET submission_review_id = sr.id
             FROM public.submission_reviews AS sr
-            WHERE ra.submission_id = new_active_submission_id
-              AND ra.rubric_id = ANY(moved_rubric_ids)
+            WHERE ra.id = ANY(v_movable_ra_ids)
               AND sr.submission_id = new_active_submission_id
               AND sr.rubric_id = ra.rubric_id;
             GET DIAGNOSTICS updated_links_count = ROW_COUNT;
@@ -3782,7 +3553,7 @@ BEGIN
   END IF;
 
   -- Held until the save commits, so a group is archived either before this list is read or after the save.
-  PERFORM public._lock_assignment_groups_for_review_write(v_assignment_id);
+  PERFORM public._lock_assignment_groups_for_review_write_internal(v_assignment_id);
   SELECT COALESCE(array_agg(s.id), ARRAY[]::bigint[]) INTO v_archived_submission_ids
   FROM public.assignment_groups ag
   JOIN public.submissions s ON s.assignment_group_id = ag.id
@@ -5130,7 +4901,7 @@ BEGIN
     -- An archived group's active submission is the one its members were graded on. Locked, so this and the
     -- archiving happen one after the other. The group before the promote lock and the counter: archiving
     -- takes neither of those.
-    IF public._lock_submission_group_is_archived(_submission_id) THEN
+    IF public._lock_submission_group_is_archived_internal(_submission_id) THEN
         RETURN FALSE;
     END IF;
 
@@ -5274,7 +5045,7 @@ BEGIN
 
   -- An archived group keeps the active submission it had. The ingestion still completes and its lease goes.
   -- The group is locked before the promote lock and the counter, as in submission_set_active.
-  v_may_activate := NOT public._lock_submission_group_is_archived(p_submission_id)
+  v_may_activate := NOT public._lock_submission_group_is_archived_internal(p_submission_id)
     AND COALESCE(p_activate_if_latest, false)
     AND NOT COALESCE(v_sub.is_not_graded, false)
     AND NOT COALESCE(v_sub.is_staged, false)
@@ -5520,7 +5291,7 @@ BEGIN
   -- An archived group's active submission is frozen. Lock the group before the promote lock,
   -- matching submission_set_active and complete_submission_ingestion_lease.
   IF v_sub.assignment_group_id IS NOT NULL
-     AND public._lock_submission_group_is_archived(p_submission_id) THEN
+     AND public._lock_submission_group_is_archived_internal(p_submission_id) THEN
     RETURN 'archived_group';
   END IF;
 
