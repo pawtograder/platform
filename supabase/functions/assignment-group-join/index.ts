@@ -3,6 +3,12 @@ import { createClient } from "jsr:@supabase/supabase-js@2";
 import { TZDate } from "npm:@date-fns/tz";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { AssignmentGroupJoinRequest } from "../_shared/FunctionTypes.d.ts";
+import {
+  assertGroupIsActive,
+  assertGroupWasNotArchived,
+  groupArchivedError,
+  rethrowIfGroupArchived
+} from "../_shared/archivedGroups.ts";
 import { enqueueSyncRepoPermissions } from "../_shared/GitHubWrapper.ts";
 import {
   IllegalArgumentError,
@@ -14,7 +20,7 @@ import {
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
 import { groupFullMessage, parseAcceptInvitationResult } from "./groupCapacity.ts";
-async function handleAssignmentGroupJoin(
+export async function handleAssignmentGroupJoin(
   req: Request,
   scope: Sentry.Scope
 ): Promise<{ message: string; joined_group: boolean }> {
@@ -26,41 +32,56 @@ async function handleAssignmentGroupJoin(
     Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
     { auth: REQUEST_SCOPED_AUTH_OPTIONS }
   );
-  const { data: assignmentGroup } = await adminSupabase
+  const { data: assignmentGroup, error: groupError } = await adminSupabase
     .from("assignment_groups")
     .select("*, assignments(*), classes(github_org, slug, time_zone), repositories(*)")
     .eq("id", assignment_group_id)
-    .single();
+    .maybeSingle();
+  if (groupError) {
+    console.error(groupError);
+    throw new Error("Failed to get assignment group");
+  }
   if (!assignmentGroup) {
     throw new IllegalArgumentError("Assignment group not found");
   }
   console.log(JSON.stringify(assignmentGroup, null, 2));
+  //Validate user for this course
+  const { enrollment } = await assertUserIsInCourse(assignmentGroup.class_id, req.headers.get("Authorization")!);
+  // Before the deadline, so that an archived group is refused in the same way whenever it is asked for.
+  assertGroupIsActive(assignmentGroup);
   const timeZone = assignmentGroup.classes.time_zone || "America/New_York";
   const groupFormationDeadline = assignmentGroup.assignments.group_formation_deadline;
   if (groupFormationDeadline && new TZDate(groupFormationDeadline, timeZone) < TZDate.tz(timeZone)) {
     throw new SecurityError("Group formation deadline has passed");
   }
-  //Validate user for this course
-  const { enrollment } = await assertUserIsInCourse(assignmentGroup.class_id, req.headers.get("Authorization")!);
 
   //Ensure not already in group
-  const { data: existingMember } = await adminSupabase
+  const { data: existingMember, error: existingMemberError } = await adminSupabase
     .from("assignment_groups_members")
     .select("*")
     .eq("assignment_group_id", assignment_group_id)
     .eq("profile_id", enrollment.private_profile_id);
+  if (existingMemberError) {
+    console.error(existingMemberError);
+    throw new Error("Failed to get group membership");
+  }
   console.log(existingMember);
-  if (existingMember && existingMember.length > 0) {
+  if (existingMember.length > 0) {
     throw new IllegalArgumentError("You are already in this group");
   }
 
   //Check for invitation
-  const { data: invitation } = await adminSupabase
+  const { data: invitation, error: invitationError } = await adminSupabase
     .from("assignment_group_invitations")
     .select("*")
     .eq("invitee", enrollment.private_profile_id)
     .eq("assignment_group_id", assignment_group_id);
-  if (invitation && invitation.length > 0) {
+  // Without this, a failed read would look like no invitation, and make a join request instead.
+  if (invitationError) {
+    console.error(invitationError);
+    throw new Error("Failed to get invitations");
+  }
+  if (invitation.length > 0) {
     //Invitation found, add directly to the group, as long as the group has room. Invitations are not capped when
     //they are sent (like join requests), so accepting one is where max_group_size is enforced. The RPC locks the
     //group row, re-counts members, inserts the membership and deletes the invitation in one transaction, so two
@@ -71,6 +92,7 @@ async function handleAssignmentGroupJoin(
     });
     if (acceptError) {
       console.log(acceptError);
+      rethrowIfGroupArchived(acceptError);
       throw new Error("Failed to add to group");
     }
     const outcome = parseAcceptInvitationResult(acceptResult);
@@ -85,7 +107,10 @@ async function handleAssignmentGroupJoin(
           throw new IllegalArgumentError("You are already in this group");
         case "already_in_assignment_group":
           throw new UserVisibleError("You are already in a group for this assignment", 409);
+        case "group_archived":
+          throw groupArchivedError();
         case "invitation_not_found":
+          await assertGroupWasNotArchived(adminSupabase, assignment_group_id, assignmentGroup.class_id);
           throw new IllegalArgumentError("This invitation is no longer available");
       }
     }
@@ -111,32 +136,23 @@ async function handleAssignmentGroupJoin(
       console.log(remaining_members_error);
       throw new UserVisibleError("Failed to get remaining members");
     }
-    //Deactivate any submissions for this assignment for this student
-    const { error: deactivateError } = await adminSupabase
-      .from("submissions")
-      .update({
-        is_active: false
-      })
-      .eq("assignment_id", assignmentGroup.assignment_id)
-      .eq("is_active", true)
-      .eq("profile_id", enrollment.private_profile_id);
-    if (deactivateError) {
-      console.log(deactivateError);
-      throw new Error("Failed to deactivate submissions");
-    }
     return {
       joined_group: true,
       message: `Joined group ${assignmentGroup.name}`
     };
   } else {
     //Ensure no join requests
-    const { data: joinRequest } = await adminSupabase
+    const { data: joinRequest, error: joinRequestError } = await adminSupabase
       .from("assignment_group_join_request")
       .select("*")
       .eq("assignment_group_id", assignment_group_id)
       .eq("profile_id", enrollment.private_profile_id)
       .eq("status", "pending");
-    if (joinRequest && joinRequest.length > 0) {
+    if (joinRequestError) {
+      console.error(joinRequestError);
+      throw new Error("Failed to get pending join requests");
+    }
+    if (joinRequest.length > 0) {
       throw new IllegalArgumentError(
         "You have already requested to join this group. Please wait for approval from a group members."
       );
@@ -151,6 +167,7 @@ async function handleAssignmentGroupJoin(
     });
     if (createError) {
       console.log(createError);
+      rethrowIfGroupArchived(createError);
       throw new Error("Failed to create join request");
     }
     return {
@@ -160,6 +177,9 @@ async function handleAssignmentGroupJoin(
   }
 }
 
-Deno.serve((req) => {
-  return wrapRequestHandler(req, handleAssignmentGroupJoin);
-});
+// Imported by tests, which call the handler directly.
+if (import.meta.main) {
+  Deno.serve((req) => {
+    return wrapRequestHandler(req, handleAssignmentGroupJoin);
+  });
+}

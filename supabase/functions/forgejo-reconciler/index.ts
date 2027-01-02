@@ -80,8 +80,8 @@ Deno.serve(async (req) => {
     console.log(
       `[forgejo-reconciler] Archived ${archives.archived} (kept ${archives.kept}, failed ${archives.failures.length}), ` +
         `accounts ${accounts.provisioned} (failed ${accounts.failures.length}), ` +
-        `repos ${repos.created} (failed ${repos.failures.length}), ` +
-        `group repos ${groupRepos.created} (failed ${groupRepos.failures.length}), ` +
+        `repos ${repos.created} (deferred ${repos.deferred}, failed ${repos.failures.length}), ` +
+        `group repos ${groupRepos.created} (deferred ${groupRepos.deferred}, failed ${groupRepos.failures.length}), ` +
         `workflow hashes ${hashes.set} (failed ${hashes.failures.length}), ` +
         `org hooks ${orgHooks.checked} (failed ${orgHooks.failures.length}), ` +
         `staff teams ${staffTeams.synced} (failed ${staffTeams.failures.length}), ` +
@@ -167,8 +167,10 @@ Deno.serve(async (req) => {
       provisioned: accounts.provisioned,
       failed: accounts.failures.length,
       repos_created: repos.created,
+      repos_deferred: repos.deferred,
       repos_failed: repos.failures.length,
       group_repos_created: groupRepos.created,
+      group_repos_deferred: groupRepos.deferred,
       group_repos_failed: groupRepos.failures.length,
       workflow_hashes_set: hashes.set,
       workflow_hashes_failed: hashes.failures.length,

@@ -322,8 +322,8 @@ function GroupMemberList({ group }: { group: AssignmentGroupWithMembersInvitatio
   );
 }
 
-function JoinGroupButton({
-  groups,
+export function JoinGroupButton({
+  groups: allGroups,
   assignment
 }: {
   groups: AssignmentGroupWithMembersInvitationsAndJoinRequests[];
@@ -333,6 +333,8 @@ function JoinGroupButton({
   const [open, setOpen] = useState(false);
   const invalidate = useInvalidate();
   const supabase = useMemo(() => createClient(), []);
+  // Nobody can join an archived group, so neither it nor an old invitation or request to it is shown.
+  const groups = useMemo(() => allGroups.filter((g) => g.archived_at == null), [allGroups]);
   const [groupToJoin, setGroupToJoin] = useState<AssignmentGroupWithMembersInvitationsAndJoinRequests | null>(null);
   const myInvitations = useMemo(() => {
     const invitations = groups.map((g) => g.assignment_group_invitations.map((i) => ({ ...i, group: g }))).flat();
@@ -728,7 +730,11 @@ function AssignmentGroupJoinRequestView({ join_request }: { join_request: Assign
         onConfirm={async () => {
           try {
             const res = await assignmentGroupApproveRequest(
-              { join_request_id: join_request.id, course_id: role.class_id },
+              {
+                join_request_id: join_request.id,
+                course_id: role.class_id,
+                assignment_group_id: join_request.assignment_group_id
+              },
               supabase
             );
             toaster.create({ title: "Join request approved", description: res.message, type: "success" });
@@ -1044,7 +1050,11 @@ export default function ManageGroupWidget({
   const { data: groups } = useList<AssignmentGroupWithMembersInvitationsAndJoinRequests>({
     resource: "assignment_groups",
     meta: { select: "*,assignment_groups_members(*),assignment_group_join_request(*),assignment_group_invitations(*)" },
-    filters: [{ field: "assignment_id", operator: "eq", value: assignment.id }],
+    filters: [
+      { field: "assignment_id", operator: "eq", value: assignment.id },
+      // Here and not after loading, so archived groups don't use up the page.
+      { field: "archived_at", operator: "null", value: true }
+    ],
     pagination: { pageSize: 1000 }
   });
   const myGroup = useMemo(() => {

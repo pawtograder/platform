@@ -12,11 +12,14 @@ import {
   acceptStudentRepoPush,
   assignmentHasRepository,
   findStudentRepository,
+  forgejoPushEventId,
   hasActiveRepositoryEnrollment,
   ilikeLiteral,
   isDefaultBranchPush,
   type PushAssignment,
+  isDirectSeedPush,
   recordCommitCheckRun,
+  SEED_PUSH_CREATED_BY,
   type RepoPush,
   type RepoPushCommit
 } from "../_shared/RepoPush.ts";
@@ -88,7 +91,13 @@ export type ForgejoPushPayload = {
   ref: string;
   before?: string | null;
   after: string;
-  repository: { full_name: string; html_url?: string; default_branch?: string | null; created_at?: string | null };
+  repository: {
+    full_name: string;
+    html_url?: string;
+    default_branch?: string | null;
+    created_at?: string | null;
+    updated_at?: string | null;
+  };
   head_commit?: ForgejoCommit | null;
   commits?: ForgejoCommit[] | null;
   /** The push's commit count. `commits` lists at most `webhook.PAYLOAD_COMMIT_LIMIT` of them. */
@@ -124,6 +133,7 @@ export function fromForgejoPush(payload: ForgejoPushPayload, receivedAt?: Date):
     pusherName: payload.pusher?.login || payload.pusher?.username || payload.sender?.login || "",
     ...(payload.before ? { before: payload.before } : {}),
     ...(payload.repository.created_at ? { repositoryCreatedAt: payload.repository.created_at } : {}),
+    ...(payload.repository.updated_at ? { repositoryUpdatedAt: payload.repository.updated_at } : {}),
     ...(receivedAt ? { receivedAt } : {})
   };
 }
@@ -162,11 +172,12 @@ export type ForgejoPushDeps = {
   /** The admin API settings, or null when the deployment has none. Needed for push-direct submissions. */
   forgejo: ForgejoConfig | null;
   /**
-   * FORGEJO_ADMIN_USERNAME. Pawtograder makes every one of its own pushes as this account (repository
-   * creation from the handout, staff file edits), so a push by it is never student work, the way a
-   * `Bot` sender is on GitHub.
+   * FORGEJO_ADMIN_USERNAME. Pawtograder creates repositories from the handout and saves staff file edits
+   * as this account, so a push by it is never student work, the way a `Bot` sender is on GitHub.
    */
   adminLogin: string | undefined;
+  /** FORGEJO_WORKER_USERNAME: the git worker's account, whose pushes are Pawtograder's too. */
+  workerLogin?: string;
   /** The repository's current head on `branch`. */
   getHeadSha?: (config: ForgejoConfig, repository: string, branch: string) => Promise<string>;
   /**
@@ -247,8 +258,12 @@ async function recordCommits(
   if (push.totalCommits !== undefined && push.totalCommits > push.commits.length) {
     scope.setTag("commits_truncated", "true");
   }
+  // As on GitHub: a deadline regrade must not take a seed's commits for the students' own.
+  const createdBy = (await isDirectSeedPush(adminSupabase, push, studentRepo.id, scope))
+    ? SEED_PUSH_CREATED_BY
+    : undefined;
   for (const commit of commitsToRecord(push)) {
-    await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope);
+    await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope, createdBy);
   }
 }
 
@@ -256,8 +271,10 @@ async function headOfBranch(config: ForgejoConfig, repository: string, branch: s
   return (await getCommit(config, repository, branch)).sha;
 }
 
-function isAdminPush(push: RepoPush, adminLogin: string | undefined): boolean {
-  return !!adminLogin && push.pusherName.toLowerCase() === adminLogin.toLowerCase();
+/** Whether Pawtograder itself pushed, as the admin or as the git worker. */
+function isAdminPush(push: RepoPush, deps: Pick<ForgejoPushDeps, "adminLogin" | "workerLogin">): boolean {
+  const pusher = push.pusherName.toLowerCase();
+  return [deps.adminLogin, deps.workerLogin].some((login) => !!login && login.toLowerCase() === pusher);
 }
 
 /**
@@ -351,7 +368,7 @@ export async function handleForgejoPush(
   if (!accepted) {
     return;
   }
-  if (!isAdminPush(push, deps.adminLogin)) {
+  if (!isAdminPush(push, deps)) {
     const enrollment = await hasActiveRepositoryEnrollment(adminSupabase, studentRepo, scope);
     if (!enrollment.active) {
       scope.setTag("skipped_reason", "dropped_student_push");
@@ -393,7 +410,7 @@ export async function handleForgejoPush(
     // at head, fall back to push-direct ONLY when the repository never had grade.yml in its
     // history (not when grade.yml was removed from an autograded repo). Without admin API settings
     // (`deps.forgejo === null`), Forgejo cannot be probed and we still record commit history.
-    if (deps.forgejo && !isAdminPush(push, deps.adminLogin)) {
+    if (deps.forgejo && !isAdminPush(push, deps)) {
       const checkGradeWorkflow = deps.hasGradeWorkflow ?? repoHasGradeWorkflow;
       let workflowPresent: boolean;
       try {
@@ -473,7 +490,7 @@ async function handlePushDirect(
   scope: Sentry.Scope
 ): Promise<void> {
   const repoName = push.repository;
-  const adminPush = isAdminPush(push, deps.adminLogin);
+  const adminPush = isAdminPush(push, deps);
   if (!studentRepo.is_github_ready) {
     // The row is reserved unready before the repository is generated from the handout, and the
     // student gets write access only after that. So an admin push to an unready row is the
@@ -598,6 +615,8 @@ async function handlePushDirect(
     // and head lookups above all run first, and a push that arrived on time must not turn late
     // because processing crossed the deadline.
     pushedAt: push.receivedAt ?? null,
+    // A redelivery arrives later but repeats the payload, so what the payload says tells it from another push.
+    eventId: forgejoPushEventId(push),
     getHeadSha: readHead
   };
   await (deps.createSubmission ?? createPushDirectSubmission)(adminSupabase, pushDirect, studentRepo, {

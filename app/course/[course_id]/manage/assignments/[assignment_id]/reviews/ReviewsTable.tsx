@@ -900,7 +900,7 @@ export default function ReviewsTable({
   const groupMembersByGroupId = useMemo(() => {
     const map = new Map<number, string[]>();
     assignmentGroupsWithMembers.rows
-      ?.filter((ag) => ag.assignment_id === assignmentIdNumber)
+      ?.filter((ag) => ag.assignment_id === assignmentIdNumber && ag.archived_at == null)
       .forEach((ag) => {
         const members = ag.assignment_groups_members?.map((m) => m.profile_id).filter(Boolean) as string[] | undefined;
         if (members && ag.id !== undefined && ag.id !== null) {

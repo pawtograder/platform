@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { NON_BROWSER_TEST_PATTERNS } from "@/playwright.config";
+import config, { NON_BROWSER_TEST_PATTERNS, SHARED_SETTING_TEST_PATTERNS } from "@/playwright.config";
 
 const E2E_DIR = path.join(process.cwd(), "tests/e2e");
 
@@ -51,5 +51,20 @@ describe("NON_BROWSER_TEST_PATTERNS in playwright.config.ts", () => {
     }
 
     expect(offenders).toEqual([]);
+  });
+});
+
+describe("SHARED_SETTING_TEST_PATTERNS in playwright.config.ts", () => {
+  it("keeps every spec that writes system_settings in one project", () => {
+    const writesSettings = /\.from\("system_settings"\)\s*\.(?:update|upsert|insert|delete)\(/;
+    const writers = listSpecFiles(E2E_DIR).filter((rel) =>
+      writesSettings.test(fs.readFileSync(path.join(E2E_DIR, rel), "utf8"))
+    );
+    expect(writers).toContain("group-repo-transitions.spec.ts");
+    const once = [...NON_BROWSER_TEST_PATTERNS, ...SHARED_SETTING_TEST_PATTERNS];
+    expect(writers.filter((rel) => !once.some((pattern) => matchesPattern(rel, pattern)))).toEqual([]);
+
+    const webkit = config.projects?.find((project) => project.name === "webkit");
+    expect(webkit?.testIgnore).toEqual(expect.arrayContaining(SHARED_SETTING_TEST_PATTERNS));
   });
 });

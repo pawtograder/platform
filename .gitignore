@@ -89,6 +89,7 @@ playwright-report-canvas/
 tests/e2e/forgejo-coder/.logs/
 tests/e2e/sso/.forgejo-coder-e2e.json
 playwright-report-forgejo-coder/
+playwright-report-staging-group-transitions/
 # Host-generated Deno lockfile — not committed; its version can differ from
 # the edge-runtime image Deno and crash the worker at boot (see .dockerignore).
 supabase/functions/deno.lock

@@ -434,7 +434,7 @@ export async function world(
     F,
     H,
     S,
-    input: { templateRepo: T, fromSha: F, toSha: H, syncedRepoSha: S, repoFullName: R }
+    input: { templateRepo: T, fromSha: F, toSha: H, syncedRepoSha: S, repoFullName: R, defaultBranch: "main" }
   };
 }
 

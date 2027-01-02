@@ -372,6 +372,33 @@ export type RepositoryListCommitsRequest = {
   repo_name: string;
   page: number;
 };
+/** repository-head-info (#1278): the default branch heads that Manage Groups previews. Up to 100 repositories. */
+export type RepositoryHeadInfoRequest = {
+  course_id: number;
+  assignment_id: number;
+  repository_ids: number[];
+};
+/**
+ * The head fields are null when the repository is empty or not created yet, or could not be read (`error`). A GitHub
+ * repository that isn't ready is not looked up. A Forgejo one is: it is also not ready while new members wait for access.
+ */
+export type RepositoryHeadInfo = {
+  repository_id: number;
+  repository: string;
+  git_provider: string;
+  is_github_ready: boolean;
+  default_branch: string | null;
+  head_sha: string | null;
+  /** The first line, up to 200 characters. Null, as the date is, when only these could not be read (`metadata_warning`). */
+  head_commit_message: string | null;
+  head_committed_at: string | null;
+  /** False only when the head is known to hold nothing but the handout. */
+  is_diverged_from_handout: boolean | null;
+  metadata_warning: string | null;
+  error: string | null;
+};
+/** In the order of `repository_ids`, without repeats. */
+export type RepositoryHeadInfoResponse = { repositories: RepositoryHeadInfo[] };
 /** workspace-open and workspace-status (#1222). Without repository_id, the caller's own or group repository. */
 export type WorkspaceOpenRequest = {
   assignment_id: number;

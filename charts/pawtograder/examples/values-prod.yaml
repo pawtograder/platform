@@ -325,7 +325,9 @@ auth:
 # setting still sends every sync to the edge worker, so nothing is queued for
 # this Deployment. The image tag follows edgeFunctions.image.tag. The GitHub
 # App keys and SENTRY_DSN come from pawtograder-edge-functions (the ESO
-# github-app bundle), the chart default.
+# github-app bundle), the chart default. Each pod requests 32Gi of node disk for
+# /work (3 x maxRepoKib per job). Leave group_repo_transitions_enabled off while
+# replicas is 0: nothing would run the repository seeds.
 handoutSyncWorker:
   enabled: true
   replicas: 0

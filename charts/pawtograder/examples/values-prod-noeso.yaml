@@ -234,6 +234,18 @@ redis:
 supavisor:
   enabled: false
 
+# ----- Git worker (docs/operations/handout-sync-worker.md) ---------------------
+# Runs git-based handout syncs and repository seeds. Its image tag follows
+# edgeFunctions.image.tag, and its GitHub App keys come from
+# pawtograder-edge-functions. Each pod requests 32Gi of node disk for /work.
+handoutSyncWorker:
+  enabled: false
+  networkPolicy:
+    enabled: true
+    # PLACEHOLDERS: confirm the cluster's real pod and service ranges first, or
+    # set cilium.enabled (docs/operations/handout-sync-worker.md).
+    clusterCIDRs: ["10.244.0.0/16", "10.96.0.0/12"]
+
 # ----- Object storage ----------------------------------------------------------
 storage:
   backend: s3

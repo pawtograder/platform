@@ -41,6 +41,23 @@ export function harnessGitDeps(fixtureRoot: string, ctrl: string): Partial<GitSy
     return new TextDecoder().decode(out.stdout).trim();
   }
 
+  /** GitHub's comparison `base...head`: where the head stands, and its commits that the base doesn't have. */
+  async function compare(gitDir: string, basehead: string) {
+    const [base, head] = basehead.split("...");
+    const revList = async (...args: string[]) =>
+      (await git(["--git-dir", gitDir, "rev-list", ...args])).split("\n").filter(Boolean);
+    const behind = await revList(`${head}..${base}`);
+    const commits = (await revList("--reverse", "--parents", `${base}..${head}`)).map((line) => {
+      const [sha, ...parents] = line.split(" ");
+      const by = { login: "pawtograder-test[bot]", type: "Bot" };
+      const commit = { message: "Sync handout updates to stub", verification: { verified: false } };
+      return { sha, parents: parents.map((parent) => ({ sha: parent })), commit, author: by, committer: by };
+    });
+    const status =
+      commits.length > 0 ? (behind.length > 0 ? "diverged" : "ahead") : behind.length > 0 ? "behind" : "identical";
+    return { status, total_commits: commits.length, commits };
+  }
+
   interface StubPr {
     number: number;
     html_url: string;
@@ -71,14 +88,17 @@ export function harnessGitDeps(fixtureRoot: string, ctrl: string): Partial<GitSy
       const gitDir = `${remotesDir}/${fullName}.git`;
       switch (route) {
         case "GET /repos/{owner}/{repo}":
-          return { data: { size: 1 } };
+          return { data: { size: 1, default_branch: "main" } };
         case "GET /users/{username}":
           return { data: { id: 4242, login: params.username } };
         case "GET /repos/{owner}/{repo}/compare/{basehead}":
-          return { data: { total_commits: 0, commits: [] } };
+          return { data: await compare(gitDir, String(params.basehead)) };
+        case "GET /repos/{owner}/{repo}/git/ref/{ref}":
+          return { data: { object: { sha: await git(["--git-dir", gitDir, "rev-parse", `refs/${params.ref}`]) } } };
         case "GET /repos/{owner}/{repo}/pulls": {
           const branch = String(params.head).split(":")[1];
-          return { data: (await loadPrs()).filter((p) => p.repo === fullName && p.head.ref === branch).reverse() };
+          const pulls = (await loadPrs()).filter((p) => p.repo === fullName && p.head.ref === branch);
+          return { data: pulls.reverse().map((p) => ({ ...p, base: { ref: "main" } })) };
         }
         case "POST /repos/{owner}/{repo}/pulls": {
           // A request GitHub is slow to answer: in flight until `ctrl/hang-pr-create` is removed.
@@ -102,7 +122,7 @@ export function harnessGitDeps(fixtureRoot: string, ctrl: string): Partial<GitSy
         case "PATCH /repos/{owner}/{repo}/pulls/{pull_number}":
           return { data: {} };
         case "GET /repos/{owner}/{repo}/pulls/{pull_number}":
-          return { data: { mergeable: true, base: { ref: "main" } } };
+          return { data: { mergeable: true, base: { ref: "main", repo: { default_branch: "main" } } } };
         case "PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge": {
           // A fast-forward stands in for GitHub's merge: the sync commit's parent is `S`, which is
           // `main` in these fixtures.

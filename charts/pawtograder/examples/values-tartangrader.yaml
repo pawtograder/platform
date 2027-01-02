@@ -23,6 +23,8 @@
 # values-preview.yaml sets web.workflowMetricsLeader on its single replica.
 # Pinning either one here would be wrong — the two are mutually exclusive, so
 # hard-coding the dedicated leader would break exactly the preview layering.
+# The same goes for handoutSyncWorker: its disk budget and network ranges belong
+# to the base overlay's cluster.
 
 web:
   branding:

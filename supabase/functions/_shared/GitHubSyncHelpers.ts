@@ -13,17 +13,22 @@ import {
   countsTowardSyncSize,
   decideFileAction,
   decodeRepoTree,
+  describeForeignCommits,
   encodeRepoTree,
   findBlockingAncestor,
   GRADE_WORKFLOW_PATH as GUARD_GRADE_WORKFLOW_PATH,
+  hasSameMode,
+  isAppBotLogin,
   isBlobMode,
   isHandoutOwnedPath,
   isOurSyncCommit,
   isSyncBranchSafeToReset,
+  isSameFile,
   pathsNeedingBlobLookup,
   renderUnresolvedSection,
   REPO_TREE_CACHE_VERSION,
   resolveAutoMerge,
+  treeHoldsHandout,
   type BlobMode,
   type ChangedFileShape,
   type RepoTree,
@@ -46,8 +51,11 @@ import {
 } from "./GitHubTextEncoding.ts";
 import * as github from "./GitHubWrapper.ts";
 import { getCreateContentLimiter } from "./GitHubWrapper.ts";
+import { type LeaseGuard, octokitUnderLease, writeUnderLease } from "./repositoryGitLease.ts";
 // (Redis-related imports consolidated above into the one createRedis line)
 import { Database } from "./SupabaseTypes.d.ts";
+import { isFirstParentAncestor } from "./firstParentLineage.ts";
+import { confirmSyncMerge, deliveredHandoutSha, type RecordedSyncPullRequest } from "./syncPullRequestMerge.ts";
 
 /**
  * Pins the guard module's copy of the grading workflow path to the one the rest of the
@@ -149,9 +157,32 @@ export interface SyncResult {
   pr_url?: string;
   merged?: boolean;
   merge_sha?: string;
+  /**
+   * The commit this sync left at the head of its open pull request's branch. A pull request merged at another commit
+   * holds something the sync didn't write. Absent when the sync found a pull request rather than writing its branch.
+   */
+  pr_head_sha?: string;
+  /** Set with `pr_head_sha`: the branch that the pull request merges into, which `verifiable_delivery` was found for. */
+  base_branch?: string;
+  /** Set with `pr_head_sha`: the commit of the repository that the pull request's branch was built on. */
+  from_repo_sha?: string;
+  /**
+   * Set with `pr_head_sha` when merging that very commit into `base_branch` leaves the whole handout there: no file was
+   * left to the student, every change of a file mode is known and in the commit, and the branch had the handout that the
+   * changes start from before the merge. Absent means it doesn't, or isn't known to.
+   */
+  verifiable_delivery?: boolean;
   error?: string;
   /** The handout holds nothing new for this repo. Safe to record as fully synced. */
   no_changes?: boolean;
+  /**
+   * The handout commit this sync itself saw the repository's default branch hold in full, with no file left to the
+   * student. Set only on proof that the changes since the previous handout arrived (a comparison of the files, or a merge
+   * of the very commit the sync wrote), and that the rest was there: the previous handout was verified, or the whole
+   * trees were compared. A merged pull request found by its branch name is no proof, because anybody who can push can
+   * name a branch. The recorded one, merged at the recorded commit, is (`deliveredHandoutSha`).
+   */
+  verified_delivered_handout_sha?: string;
   /**
    * The handout DOES hold something new, and none of it could be written, because every
    * changed file is the student's own work.
@@ -192,9 +223,9 @@ export interface SyncResult {
    */
   terminal_reason?: string;
   /**
-   * Set by the git path only, when the failure is about this job and says nothing about
-   * GitHub's health: a deadline, a full disk, a lost lease, a git child that failed locally
-   * (`REDELIVERY_KINDS` in gitSync/syncEntry.ts). The value is the engine's error kind. The
+   * Set when the failure is about this job and says nothing about GitHub's health: a deadline,
+   * a full disk, a lost lease, a git child that failed locally (`REDELIVERY_KINDS` in
+   * gitSync/syncEntry.ts), or on the REST path a `SyncRedeliveryError`. The value is the kind. The
    * handler records it on the row and leaves the message for pgmq to redeliver after its
    * visibility timeout, instead of the generic path's requeue, which opens the org's
    * `sync_repo_to_handout` circuit and so pauses every handout sync in the org over one repo.
@@ -732,6 +763,8 @@ export async function resolveSyncBaselineSha(
  * `removedPaths` are the paths the handout is DELETING. They are exempt from the structural
  * ancestor check, because a deletion asks for no directory to exist: a path the student has
  * already removed, or buried under a file of their own, needs nothing done to it.
+ *
+ * `unknownMode` is as for `classifyStudentFile`: "differs" when an empty answer is taken as proof of a delivery.
  */
 export async function findStudentModifiedFiles(
   repoFullName: string,
@@ -740,7 +773,8 @@ export async function findStudentModifiedFiles(
   fromSha: string | null,
   paths: readonly string[],
   scope?: Sentry.Scope,
-  removedPaths?: ReadonlySet<string>
+  removedPaths?: ReadonlySet<string>,
+  unknownMode: "ignored" | "differs" = "ignored"
 ): Promise<Map<string, UnresolvedReason>> {
   const modified = new Map<string, UnresolvedReason>();
   if (paths.length === 0) return modified;
@@ -812,7 +846,7 @@ export async function findStudentModifiedFiles(
   ]);
 
   for (const path of paths) {
-    const verdict = classifyStudentFile(studentEntries.get(path), handoutEntries.get(path));
+    const verdict = classifyStudentFile(studentEntries.get(path), handoutEntries.get(path), { unknownMode });
     // A path can be unreachable, when a file of the student's stands where one of its parent
     // directories has to go -- unless the handout is what put that file there, which the
     // handout tree is passed in to answer.
@@ -837,12 +871,65 @@ export async function findStudentModifiedFiles(
   return modified;
 }
 
+/** The most files that GitHub's compare endpoint lists. It leaves out the rest without saying so. */
+const MAX_COMPARE_FILES = 300;
+
+/**
+ * Every file that differs between two revisions of the handout, by content or mode, from their whole trees. Throws
+ * `HandoutListingTruncatedError` when GitHub cut either listing short: acting on part of the answer would record the
+ * revision as delivered with files missing.
+ *
+ * There are no patches here. A changed file is "added" rather than "modified": it is written whole from the handout's
+ * blob, which is what `createBranchAndCommit` does for an added file and what `isRepoAlreadyInSync` compares by sha.
+ */
+async function diffHandoutTrees(
+  templateRepo: string,
+  fromSha: string,
+  toSha: string,
+  scope?: Sentry.Scope
+): Promise<FileChange[]> {
+  const [fromTree, toTree] = await Promise.all([
+    getRepoTree(templateRepo, fromSha, scope),
+    getRepoTree(templateRepo, toSha, scope)
+  ]);
+  if (fromTree.truncated || toTree.truncated) {
+    throw new HandoutListingTruncatedError(templateRepo, toTree.truncated ? toSha : fromSha);
+  }
+
+  const changes: FileChange[] = [];
+  for (const [path, entry] of toTree.entries) {
+    if (entry.type !== "blob" || !entry.sha) continue;
+    const before = fromTree.entries.get(path);
+    if (before?.type === "blob" && before.sha === entry.sha && before.mode === entry.mode) continue;
+    changes.push({
+      path,
+      sha: entry.sha,
+      isBinary: isBinaryPath(path),
+      status: "added",
+      size: entry.size,
+      mode: entry.mode
+    });
+  }
+  for (const [path, entry] of fromTree.entries) {
+    if (entry.type === "blob" && toTree.entries.get(path)?.type !== "blob") changes.push({ path, status: "removed" });
+  }
+  return changes;
+}
+
+/** What `getChangedFiles` caches. Only a complete list is ever written, and `complete` says so to whoever reads it. */
+interface CachedFileChanges {
+  complete: true;
+  files: FileChange[];
+}
+
 /**
  * Get all changed files between two commits in a template repository.
  * Returns metadata + patches only; binary file content is fetched lazily during
  * `createBranchAndCommit`. `size` is populated for every entry (looked up from
  * the recursive tree) so callers can make size-aware decisions without touching
  * any blob content.
+ *
+ * The list is complete, or this throws: a missing file would count as delivered.
  *
  * Results are cached in Redis with a 12-hour TTL.
  */
@@ -858,9 +945,11 @@ export async function getChangedFiles(
   // every file as 100644 -- which is what it did before modes were carried, so nothing breaks,
   // but it would do it silently for the 12 hours a stale entry lives. A new key is one string.
   //
+  // v3: the entry says that its list is complete. A v2 one can lack the files past `MAX_COMPARE_FILES`.
+  //
   // The strategy is part of the key because the two produce different answers for the same
   // pair of shas, which is the whole reason the rewritten one exists.
-  const cacheKey = `github:changed-files:v2:${diffStrategy}:${templateRepo}/${fromSha || "initial"}/${toSha}`;
+  const cacheKey = `github:changed-files:v3:${diffStrategy}:${templateRepo}/${fromSha || "initial"}/${toSha}`;
   const redis = getRedisClient();
 
   if (redis) {
@@ -869,12 +958,15 @@ export async function getChangedFiles(
       // only JSON.parse a raw string so REDIS_URL deploys actually hit the cache.
       const cached = await redis.get(cacheKey);
       if (cached != null) {
-        scope?.addBreadcrumb({
-          message: `Cache hit for changed files: ${cacheKey}`,
-          category: "cache",
-          level: "info"
-        });
-        return (typeof cached === "string" ? JSON.parse(cached) : cached) as FileChange[];
+        const entry = (typeof cached === "string" ? JSON.parse(cached) : cached) as Partial<CachedFileChanges>;
+        if (entry.complete === true && Array.isArray(entry.files)) {
+          scope?.addBreadcrumb({
+            message: `Cache hit for changed files: ${cacheKey}`,
+            category: "cache",
+            level: "info"
+          });
+          return entry.files;
+        }
       }
     } catch (error) {
       console.error("Redis cache read error:", error);
@@ -955,39 +1047,7 @@ export async function getChangedFiles(
     // reports them, exactly as it does for a binary file. That is the right shape for a
     // rewrite -- make the untouched files match the new head, leave their work alone and say
     // so -- and it is the same shape the initial sync already produces.
-    const [fromTree, toTree] = await Promise.all([
-      getRepoTree(templateRepo, fromSha, scope),
-      getRepoTree(templateRepo, toSha, scope)
-    ]);
-    // A truncated listing on either side is a partial answer to "what does this handout
-    // contain", and acting on it would record a revision as delivered having written some of
-    // it. Same reasoning, and the same terminal error, as the initial sync.
-    if (fromTree.truncated || toTree.truncated) {
-      throw new HandoutListingTruncatedError(templateRepo, toTree.truncated ? toSha : fromSha);
-    }
-
-    for (const [path, entry] of toTree.entries) {
-      if (entry.type !== "blob" || !entry.sha) continue;
-      const before = fromTree.entries.get(path);
-      if (before?.type === "blob" && before.sha === entry.sha && before.mode === entry.mode) continue;
-      fileChanges.push({
-        path,
-        sha: entry.sha,
-        isBinary: isBinaryPath(path),
-        // "added" rather than "modified" because there is no patch to apply: this entry is
-        // written wholesale from the handout's blob, which is what `createBranchAndCommit`
-        // does for an added file and what `isRepoAlreadyInSync` compares by sha.
-        status: "added",
-        size: entry.size,
-        mode: entry.mode
-      });
-    }
-    for (const [path, entry] of fromTree.entries) {
-      if (entry.type !== "blob") continue;
-      const after = toTree.entries.get(path);
-      if (after?.type === "blob") continue;
-      fileChanges.push({ path, status: "removed" });
-    }
+    fileChanges.push(...(await diffHandoutTrees(templateRepo, fromSha, toSha, scope)));
     scope?.setTag("handout_diff_strategy", "rewritten");
     scope?.addBreadcrumb({
       message:
@@ -1074,12 +1134,31 @@ export async function getChangedFiles(
         });
       }
     }
+
+    // At the limit there can be more, which the two trees show. The listed ones keep their patches, which merge the
+    // change into a student's edited copy.
+    if ((comparison.files?.length ?? 0) >= MAX_COMPARE_FILES) {
+      const listed = new Set(fileChanges.map((file) => file.path));
+      const all = await diffHandoutTrees(templateRepo, fromSha, toSha, scope);
+      const omitted = all.filter((file) => !listed.has(file.path));
+      fileChanges.push(...omitted);
+      scope?.setTag("handout_compare_capped", "true");
+      scope?.addBreadcrumb({
+        message: `GitHub's comparison of ${templateRepo} left out ${omitted.length} changed file(s); added from the trees`,
+        category: "sync",
+        level: "info"
+      });
+    }
   }
 
   // Cache the result with 12-hour TTL (43200 seconds)
   if (redis) {
     try {
-      await redis.setex(cacheKey, 43200, JSON.stringify(fileChanges));
+      await redis.setex(
+        cacheKey,
+        43200,
+        JSON.stringify({ complete: true, files: fileChanges } satisfies CachedFileChanges)
+      );
       scope?.addBreadcrumb({
         message: `Cached changed files: ${cacheKey}`,
         category: "cache",
@@ -1120,7 +1199,8 @@ async function copyBlobBetweenRepos(
   templateBlobSha: string,
   studentRepoFullName: string,
   filePath: string,
-  scope?: Sentry.Scope
+  scope?: Sentry.Scope,
+  lease?: LeaseGuard
 ): Promise<string> {
   const templateOctokit = await github.getOctoKit(templateRepo, scope);
   const studentOctokit = await github.getOctoKit(studentRepoFullName, scope);
@@ -1154,7 +1234,8 @@ async function copyBlobBetweenRepos(
       ...commonHeaders,
       Accept: "application/vnd.github.v3.raw",
       Authorization: `token ${tAuth.token}`
-    }
+    },
+    signal: lease?.signal
   });
   if (!getResponse.ok) {
     const body = await getResponse.text().catch(() => "");
@@ -1204,16 +1285,19 @@ async function copyBlobBetweenRepos(
   const body = new Blob(['{"content":"', base64, '","encoding":"base64"}'], {
     type: "application/json"
   });
-  const postResponse = await fetch(postUrl, {
-    method: "POST",
-    headers: {
-      ...commonHeaders,
-      Accept: "application/vnd.github+json",
-      Authorization: `token ${sAuth.token}`,
-      "Content-Type": "application/json"
-    },
-    body
-  });
+  const postResponse = await writeUnderLease(lease, () =>
+    fetch(postUrl, {
+      method: "POST",
+      headers: {
+        ...commonHeaders,
+        Accept: "application/vnd.github+json",
+        Authorization: `token ${sAuth.token}`,
+        "Content-Type": "application/json"
+      },
+      body,
+      signal: lease?.signal
+    })
+  );
   if (!postResponse.ok) {
     const errBody = await postResponse.text().catch(() => "");
     throw Object.assign(
@@ -1355,8 +1439,7 @@ async function readBranchHeadSha(repoFullName: string, branchName: string, scope
 /**
  * Re-read a branch and fail unless it is still where the caller last saw it.
  *
- * Used immediately before a destructive ref update, so the validation that authorized it is
- * as fresh as it can be made without a compare-and-swap.
+ * Used after a compare-and-swap was refused, to tell a push from any other cause. It authorizes no write.
  */
 async function assertBranchStillAt(
   repoFullName: string,
@@ -1398,11 +1481,9 @@ export const GIT_NULL_OID = "0".repeat(40);
  * Returns false, rather than throwing, for EVERY failure: the mutation being unavailable on
  * this deployment, a transport error, and a rejected `beforeOid` alike. There is no error this
  * function can misclassify, because it does not classify -- and that is what makes it safe to
- * put an untested mutation on a destructive path. What each caller does with false is its own
- * decision, and they differ: the reset falls back to REST, which re-reads the ref and refuses
- * the write if it moved, so a rejection reaches the same refusal by another route; the empty-
- * branch cleanup keeps the branch instead, because an unprotected delete of a ref in a
- * student's repository is not a fallback worth having for a piece of tidying.
+ * put an untested mutation on a destructive path. On false every caller keeps the branch: the
+ * reset fails the sync, to be tried again, and the cleanups leave the branch behind. None may
+ * fall back to a REST write, which has no expected head and could discard a student's push.
  *
  * `GraphQL-Features: update_refs` is sent because the mutation has shipped behind that opt-in;
  * GitHub ignores the header where it is no longer needed.
@@ -1444,7 +1525,7 @@ export async function updateRefWithExpectedHead(
     scope?.setTag("sync_branch_reset_mode", "compare_and_swap");
     return true;
   } catch (error) {
-    scope?.setTag("sync_branch_reset_mode", "rest_fallback");
+    scope?.setTag("sync_branch_reset_mode", "refused");
     scope?.addBreadcrumb({
       message:
         `Compare-and-swap reset of ${repoFullName} ${branchName} to ${newSha.substring(0, 7)} ` +
@@ -1530,8 +1611,9 @@ export class SyncTreeTooLargeError extends TerminalSyncError {
  * Thrown when GitHub truncates a handout listing that is being read as the definition of what
  * the handout contains.
  *
- * Two paths do that: the initial sync, which has no earlier revision to compare against, and a
- * rewritten history, which is diffed tree-to-tree. An ordinary update gets its file list from
+ * Three paths do that: the initial sync, which has no earlier revision to compare against, a
+ * rewritten history, which is diffed tree-to-tree, and an update with more files than a compare lists
+ * (`MAX_COMPARE_FILES`). Any other ordinary update gets its file list from
  * a compare and reads the tree for sizes and modes alone, which degrade without breaking.
  * Terminal because the next attempt asks GitHub the same question about the same commit and
  * gets the same truncated answer.
@@ -1568,6 +1650,21 @@ export class SyncBaselineUnavailableError extends TerminalSyncError {
       "sync_baseline_unavailable"
     );
     this.name = "SyncBaselineUnavailableError";
+  }
+}
+
+/**
+ * A failure about this one job that another attempt can fix, such as a branch that somebody moved during the sync. It
+ * says nothing about GitHub's health, so it becomes `SyncResult.redeliver_kind` and stays out of the organization's
+ * circuit breaker. `kind` is one of the git engine's error kinds.
+ */
+export class SyncRedeliveryError extends Error {
+  constructor(
+    message: string,
+    readonly kind: "lease_rejected" | "branch_moved_before_pr"
+  ) {
+    super(message);
+    this.name = "SyncRedeliveryError";
   }
 }
 
@@ -1623,6 +1720,22 @@ export class SyncBranchNotOursError extends TerminalSyncError {
   }
 }
 
+/** What `isOurSyncCommit` needs of a commit, from GitHub's description of it. */
+function toSyncBranchCommit(c: {
+  commit?: { message?: string; verification?: { verified?: boolean } };
+  author?: { login?: string; type?: string } | null;
+  committer?: { login?: string; type?: string } | null;
+}): SyncBranchCommit {
+  return {
+    subject: (c.commit?.message ?? "").split("\n")[0],
+    authorLogin: c.author?.login,
+    authorType: c.author?.type,
+    committerLogin: c.committer?.login,
+    committerType: c.committer?.type,
+    verified: c.commit?.verification?.verified
+  };
+}
+
 /**
  * Refuse to reset a sync branch that someone else has pushed to.
  *
@@ -1671,28 +1784,20 @@ async function assertSyncBranchSafeToReset(
     ]);
   }
 
-  // Subject AND authorship. The subject alone is a string anyone can type, and this repo
-  // has already lost work to exactly that kind of over-matching (see the comments on
-  // SYNC_COMMIT_SUBJECT_RE in handoutSyncPush.ts). `author` and `committer` are the GitHub
-  // accounts GitHub attributed the commit to; either is null when it could not attribute it
-  // at all. See `isOurSyncCommit` for why both the type and the login matter.
-  const commits: SyncBranchCommit[] = (comparison.commits ?? []).map((c) => ({
-    subject: (c.commit?.message ?? "").split("\n")[0],
-    authorType: c.author?.type,
-    committerLogin: c.committer?.login,
-    committerType: c.committer?.type,
-    verified: c.commit?.verification?.verified
-  }));
-  if (isSyncBranchSafeToReset(commits)) return branchHead;
-
-  const foreign = commits
-    .filter((commit) => !isOurSyncCommit(commit))
-    .map(
-      (commit) =>
-        `${commit.subject} (author type: ${commit.authorType ?? "unattributed"}, ` +
-        `committer: ${commit.committerLogin ?? "unattributed"} [${commit.committerType ?? "unattributed"}], ` +
-        `verified: ${commit.verified === true})`
+  const commits = (comparison.commits ?? []).map(toSyncBranchCommit);
+  // Nothing is ahead of the base, so a reset discards nothing.
+  if (commits.length === 0) return branchHead;
+  const appSlug = await github.getAppSlug(scope);
+  // Without it nothing can be shown to be ours, nor to be someone else's. Another attempt may be able to read it.
+  if (!appSlug) {
+    throw new Error(
+      `Cannot resolve the GitHub App's slug (GITHUB_APP_SLUG or GET /app), so ${repoFullName} branch '${branchName}' ` +
+        `can't be shown to be ours and was left alone`
     );
+  }
+  if (isSyncBranchSafeToReset(commits, appSlug)) return branchHead;
+
+  const foreign = describeForeignCommits(commits, appSlug);
   scope?.setTag("sync_branch_foreign_commits", String(foreign.length));
   throw new SyncBranchNotOursError(repoFullName, branchName, foreign);
 }
@@ -1713,8 +1818,10 @@ async function assertSyncBranchSafeToReset(
  *                          `findStudentModifiedFiles`. Computed by the caller because the
  *                          size pre-flight has to see it too, and computing it twice would
  *                          be two more tree reads for the same answer.
- * @returns `unresolved`, the files left to the student, and `committed`, false when every
- *          file was left to them and there was nothing to commit at all.
+ * @param lease - The repository's lease. Every write is checked against it.
+ * @returns `unresolved`, the files left to the student, `committed`, false when every file was
+ *          left to them and there was nothing to commit at all, and `otherModePaths`, the files
+ *          in the commit whose mode isn't known to be the handout's.
  */
 export async function createBranchAndCommit(
   repoFullName: string,
@@ -1725,12 +1832,14 @@ export async function createBranchAndCommit(
   scope?: Sentry.Scope,
   templateRepo?: string,
   templateSha?: string,
-  studentModified: Map<string, UnresolvedReason> = new Map()
-): Promise<{ unresolved: UnresolvedFile[]; committed: boolean }> {
-  const octokit = await github.getOctoKit(repoFullName, scope);
-  if (!octokit) {
+  studentModified: Map<string, UnresolvedReason> = new Map(),
+  lease?: LeaseGuard
+): Promise<{ unresolved: UnresolvedFile[]; committed: boolean; commitSha?: string; otherModePaths: string[] }> {
+  const unguarded = await github.getOctoKit(repoFullName, scope);
+  if (!unguarded) {
     throw new Error(`No octokit found for repository ${repoFullName}`);
   }
+  const octokit = octokitUnderLease(unguarded, lease);
 
   const [owner, repo] = repoFullName.split("/");
   scope?.setTag("owner", owner);
@@ -1778,59 +1887,14 @@ export async function createBranchAndCommit(
         // push that landed in between was rejected by GitHub rather than discarded by us.
         newRef = { ref: `refs/heads/${branchName}` };
       } else {
-        // No compare-and-swap available, so fall back to re-reading the branch and writing:
-        // confirm it is still where it was when the authorization was computed. A push between
-        // the two invalidates it, and this is a destructive write.
-        //
-        // This NARROWS the window, it does not close it: a push arriving between this check and
-        // the ref update below is still lost. REST has no expected-head parameter on a ref
-        // update, which is why the compare-and-swap above is tried first. This path is what
-        // runs when GitHub will not do it for us.
+        // The swap was refused or could not be made. REST has no expected head, neither to update a ref nor to
+        // delete one, so it could discard a push that arrives after any check made here. The branch stays as it is.
         await assertBranchStillAt(repoFullName, branchName, validatedHead, scope);
-
-        try {
-          const updateResult = await octokit.request("PATCH /repos/{owner}/{repo}/git/refs/{ref}", {
-            owner,
-            repo,
-            ref: `heads/${branchName}`,
-            sha: baseSha,
-            force: true // Force update even if not a fast-forward
-          });
-          newRef = updateResult.data;
-        } catch (updateError: unknown) {
-          // If force update fails, try delete then create
-          const updateErrorMsg = updateError instanceof Error ? updateError.message : String(updateError);
-          scope?.addBreadcrumb({
-            message: `Force update failed: ${updateErrorMsg}, trying delete+create`,
-            category: "git",
-            level: "warning"
-          });
-
-          // Deleting the ref is more destructive than the update that just failed, and one
-          // reason that update fails is the branch having moved. Re-check before deleting
-          // rather than treating the failed update as permission to try something more
-          // destructive.
-          await assertBranchStillAt(repoFullName, branchName, validatedHead, scope);
-
-          try {
-            await octokit.request("DELETE /repos/{owner}/{repo}/git/refs/{ref}", {
-              owner,
-              repo,
-              ref: `heads/${branchName}`
-            });
-          } catch {
-            // Ignore delete errors - branch might not exist or might be protected
-          }
-
-          // Try create again
-          const retryResult = await octokit.request("POST /repos/{owner}/{repo}/git/refs", {
-            owner,
-            repo,
-            ref: `refs/heads/${branchName}`,
-            sha: baseSha
-          });
-          newRef = retryResult.data;
-        }
+        throw new SyncRedeliveryError(
+          `Could not reset ${repoFullName} branch '${branchName}' from ${validatedHead.substring(0, 7)} to ` +
+            `${baseSha.substring(0, 7)} in one step, so it was left alone`,
+          "lease_rejected"
+        );
       }
     } else {
       // Some other error - rethrow
@@ -2216,7 +2280,7 @@ export async function createBranchAndCommit(
         throw new Error(`File ${file.path} requires lazy blob fetch but no templateRepo provided`);
       }
 
-      const blobSha = await copyBlobBetweenRepos(templateRepo, file.sha, repoFullName, file.path, scope);
+      const blobSha = await copyBlobBetweenRepos(templateRepo, file.sha, repoFullName, file.path, scope, lease);
 
       // Account for the bytes we transiently held for this file (raw + base64).
       // We deliberately discarded the buffer above, so we approximate from the
@@ -2279,7 +2343,7 @@ export async function createBranchAndCommit(
         level: "warning"
       });
     }
-    return { unresolved, committed: false };
+    return { unresolved, committed: false, otherModePaths: [] };
   }
 
   const { data: newTree } = await octokit.request("POST /repos/{owner}/{repo}/git/trees", {
@@ -2303,7 +2367,12 @@ export async function createBranchAndCommit(
     sha: newCommit.sha
   });
 
-  return { unresolved, committed: true };
+  // A file that the student edited keeps their mode, and a truncated listing leaves the handout's mode out.
+  const handoutModes = new Map(files.map((file) => [file.path, file.mode]));
+  const otherModePaths = treeItems
+    .filter((item) => item.sha !== null && item.mode !== handoutModes.get(item.path))
+    .map((item) => item.path);
+  return { unresolved, committed: true, commitSha: newCommit.sha, otherModePaths };
 }
 
 /**
@@ -2316,12 +2385,14 @@ export async function createPullRequest(
   title: string,
   body: string,
   adminSupabase: SupabaseClient<Database>,
-  scope?: Sentry.Scope
+  scope?: Sentry.Scope,
+  lease?: LeaseGuard
 ): Promise<number> {
-  const octokit = await github.getOctoKit(repoFullName, scope);
-  if (!octokit) {
+  const unguarded = await github.getOctoKit(repoFullName, scope);
+  if (!unguarded) {
     throw new Error(`No octokit found for repository ${repoFullName}`);
   }
+  const octokit = octokitUnderLease(unguarded, lease);
 
   const [owner, repo] = repoFullName.split("/");
 
@@ -2361,18 +2432,12 @@ export async function createPullRequest(
 /**
  * Check if a repository already has the handout changes applied.
  *
- * This handles the case where a PR was merged but our database wasn't updated.
- * The student may have made ADDITIONAL edits to files (changing the SHA),
- * but the handout patch might already be applied.
- *
- * We check this by simulating what would happen if we applied the patches:
- * - For removed files: check if they're already gone
- * - For binary files: check if the content matches the template
- * - For text files with patches: check if applying the patch results in no change
- *   (meaning the patch is already applied)
+ * This handles the case where a PR was merged but our database wasn't updated. Every removed file must be gone, and
+ * every other one must be the handout's, by content and mode. A file that the student has also edited doesn't count,
+ * because nothing short of equality shows that the handout's change is in it.
  *
  * `studentRef` is the commit to read the student's repository at, and a caller that is going
- * to RECORD this answer must pass a sha rather than accept the default branch name. Every
+ * to RECORD this answer must pass a sha rather than a branch name. Every
  * file below is a separate request, so "main" is a different commit for each one as soon as a
  * push lands mid-check, and the verdict then describes no state that ever existed. Worse, the
  * caller records `synced_handout_sha = toSha` on a true answer while `synced_repo_sha` stays
@@ -2387,18 +2452,15 @@ export async function isRepoAlreadyInSync(
   templateRepo: string,
   changedFiles: FileChange[],
   templateToSha: string,
-  scope?: Sentry.Scope,
-  studentRef: string = "main"
+  scope: Sentry.Scope | undefined,
+  studentRef: string
 ): Promise<boolean> {
   const studentOctokit = await github.getOctoKit(studentRepoFullName, scope);
-  const templateOctokit = await github.getOctoKit(templateRepo, scope);
-
-  if (!studentOctokit || !templateOctokit) {
+  if (!studentOctokit) {
     return false; // Can't verify, assume not in sync
   }
 
   const [studentOwner, studentRepo] = studentRepoFullName.split("/");
-  const [templateOwner, templateRepoName] = templateRepo.split("/");
 
   scope?.addBreadcrumb({
     message: `Checking if ${studentRepoFullName} already has handout changes applied (${changedFiles.length} files)`,
@@ -2407,169 +2469,56 @@ export async function isRepoAlreadyInSync(
   });
 
   try {
+    // A listing that GitHub cut short can lack a file, which then counts as not in sync.
+    const { entries: studentEntries } = await getRepoTree(studentRepoFullName, studentRef, scope);
+    const isListingNeeded = changedFiles.some((file) => file.status !== "removed" && !(file.mode && file.sha));
+    const handoutEntries = isListingNeeded
+      ? (await getRepoTree(templateRepo, templateToSha, scope)).entries
+      : new Map<string, RepoTreeEntry>();
+
     for (const file of changedFiles) {
-      // Handle removed files
-      if (file.status === "removed") {
-        try {
-          await studentOctokit.request("GET /repos/{owner}/{repo}/contents/{path}", {
-            owner: studentOwner,
-            repo: studentRepo,
-            path: file.path,
-            ref: studentRef
-          });
-          // File still exists - not in sync
+      if (file.status !== "removed") {
+        const listed = handoutEntries.get(file.path);
+        const sha = file.sha ?? listed?.sha;
+        const mode = file.mode ?? listed?.mode;
+        if (!sha || !isSameFile(studentEntries.get(file.path), { type: "blob", sha, mode })) {
           scope?.addBreadcrumb({
-            message: `File ${file.path} should be removed but still exists`,
+            message: `File ${file.path} is missing, or its content or mode isn't known to be the handout's`,
             category: "sync",
             level: "debug"
           });
           return false;
-        } catch (error: unknown) {
-          // Only treat 404 as "file doesn't exist" - other errors (rate limit, auth, network) should fail the check
-          const status =
-            error && typeof error === "object" && "status" in error ? (error as { status: number }).status : undefined;
-          if (status === 404) {
-            // File doesn't exist - good, it was supposed to be removed
-            continue;
-          }
-          // Other error (rate limit, auth, network, etc.) - can't reliably determine sync status
-          scope?.addBreadcrumb({
-            message: `Error checking if removed file ${file.path} exists: status=${status}, error=${error}`,
-            category: "sync",
-            level: "warning"
-          });
-          return false;
         }
+        continue;
       }
 
-      // For binary files: compare blob SHAs (cheap, constant memory) instead of
-      // downloading both contents. The contents endpoint returns the file's blob SHA.
-      if (file.isBinary) {
-        if (!file.sha) {
-          // Can't verify without template SHA — fall through to "not in sync"
-          return false;
-        }
-        try {
-          const { data: studentMeta } = await studentOctokit.request("GET /repos/{owner}/{repo}/contents/{path}", {
-            owner: studentOwner,
-            repo: studentRepo,
-            path: file.path,
-            ref: studentRef
-          });
-          const studentSha =
-            studentMeta && typeof studentMeta === "object" && "sha" in studentMeta
-              ? (studentMeta as { sha?: string }).sha
-              : undefined;
-          if (!studentSha || studentSha !== file.sha) {
-            scope?.addBreadcrumb({
-              message: `Binary file ${file.path} blob SHA differs from template`,
-              category: "sync",
-              level: "debug"
-            });
-            return false;
-          }
-          continue;
-        } catch (error: unknown) {
-          const status =
-            error && typeof error === "object" && "status" in error ? (error as { status: number }).status : undefined;
-          scope?.addBreadcrumb({
-            message: `Error fetching binary file ${file.path} from student repo: status=${status}, error=${error}`,
-            category: "sync",
-            level: "warning"
-          });
-          return false;
-        }
-      }
-
-      // For text files with patches we need student content to apply the patch.
-      let studentContent: string;
-      let studentBlobSha: string | undefined;
       try {
-        ({ text: studentContent, sha: studentBlobSha } = await fetchTextFileAtRef(
-          studentRepoFullName,
-          file.path,
-          studentRef,
-          scope
-        ));
+        await studentOctokit.request("GET /repos/{owner}/{repo}/contents/{path}", {
+          owner: studentOwner,
+          repo: studentRepo,
+          path: file.path,
+          ref: studentRef
+        });
+        // File still exists - not in sync
+        scope?.addBreadcrumb({
+          message: `File ${file.path} should be removed but still exists`,
+          category: "sync",
+          level: "debug"
+        });
+        return false;
       } catch (error: unknown) {
+        // Only treat 404 as "file doesn't exist" - other errors (rate limit, auth, network) should fail the check
         const status =
           error && typeof error === "object" && "status" in error ? (error as { status: number }).status : undefined;
         if (status === 404) {
-          scope?.addBreadcrumb({
-            message: `File ${file.path} doesn't exist in student repo but should`,
-            category: "sync",
-            level: "debug"
-          });
-        } else {
-          scope?.addBreadcrumb({
-            message: `Error fetching file ${file.path} from student repo: status=${status}, error=${error}`,
-            category: "sync",
-            level: "warning"
-          });
-        }
-        return false;
-      }
-
-      // For text files with patches: check if applying the patch results in no change
-      if (file.patch && !file.isBinary) {
-        try {
-          const patchedContent = applyPatch(studentContent, file.patch);
-
-          if (patchedContent === false) {
-            // Patch failed to apply - could mean conflicts or already applied differently.
-            // Compare student's file to expected template content as a loose secondary check.
-            try {
-              const expectedContent = (
-                file.sha
-                  ? await fetchTextBlobFromRepo(templateRepo, file.sha, file.path, scope)
-                  : await fetchTextFileAtRef(templateRepo, file.path, templateToSha, scope)
-              ).text;
-              if (studentContent.includes(expectedContent) || expectedContent === studentContent) {
-                continue;
-              }
-            } catch {
-              // Couldn't fetch template content for comparison — treat as not in sync.
-            }
-
-            scope?.addBreadcrumb({
-              message: `Patch for ${file.path} failed to apply and content doesn't match template`,
-              category: "sync",
-              level: "debug"
-            });
-            return false;
-          }
-
-          if (patchedContent === studentContent) {
-            // The patch is already applied
-            continue;
-          }
-
-          scope?.addBreadcrumb({
-            message: `File ${file.path} would change if patch applied - not in sync`,
-            category: "sync",
-            level: "debug"
-          });
-          return false;
-        } catch (patchError) {
-          scope?.addBreadcrumb({
-            message: `Error applying patch to ${file.path}: ${patchError}`,
-            category: "sync",
-            level: "debug"
-          });
-          return false;
-        }
-      }
-
-      // For added text files (no patch): compare student blob SHA to template blob SHA.
-      // GitHub blob SHAs are content-addressable, so equal SHAs means equal content.
-      if (file.status === "added" && file.sha) {
-        if (studentBlobSha && studentBlobSha === file.sha) {
+          // File doesn't exist - good, it was supposed to be removed
           continue;
         }
+        // Other error (rate limit, auth, network, etc.) - can't reliably determine sync status
         scope?.addBreadcrumb({
-          message: `Added text file ${file.path} blob SHA differs from template (student=${studentBlobSha ?? "n/a"}, template=${file.sha})`,
+          message: `Error checking if removed file ${file.path} exists: status=${status}, error=${error}`,
           category: "sync",
-          level: "debug"
+          level: "warning"
         });
         return false;
       }
@@ -2593,85 +2542,212 @@ export async function isRepoAlreadyInSync(
 }
 
 /**
- * Find existing sync PRs for a repository with the given branch name pattern.
- * Returns info about any existing PR (open, merged, or closed without merge).
+ * Whether the student's repository holds every file of the handout, by content and mode, at `studentSha`. This compares
+ * the whole trees, so unlike `isRepoAlreadyInSync` it needs nothing to be known about earlier handouts. False when
+ * either listing is incomplete or can't be read.
  */
-export async function findExistingSyncPR(
-  repoFullName: string,
-  branchName: string,
+async function repoHoldsWholeHandout(
+  studentRepoFullName: string,
+  studentSha: string,
+  templateRepo: string,
+  toSha: string,
   scope?: Sentry.Scope
-): Promise<{
-  exists: boolean;
-  merged?: boolean;
-  isOpen?: boolean;
-  closedWithoutMerge?: boolean;
-  prNumber?: number;
-  prUrl?: string;
-  mergeSha?: string;
-} | null> {
-  const octokit = await github.getOctoKit(repoFullName, scope);
-  if (!octokit) {
-    return null;
-  }
-
-  const [owner, repo] = repoFullName.split("/");
-
+): Promise<boolean> {
   try {
-    // Search for PRs with the given head branch
-    const { data: prs } = await octokit.request("GET /repos/{owner}/{repo}/pulls", {
-      owner,
-      repo,
-      head: `${owner}:${branchName}`,
-      state: "all" // Include both open and closed PRs
-    });
-
-    if (prs.length === 0) {
-      return { exists: false };
-    }
-
-    const pr = prs[0]; // Get the most recent PR with this branch
-    const prUrl = pr.html_url;
-    const merged = pr.merged_at !== null;
-    const isOpen = pr.state === "open";
-    const closedWithoutMerge = pr.state === "closed" && !merged;
-
-    scope?.addBreadcrumb({
-      message: `Found existing PR #${pr.number} for branch ${branchName} (state: ${pr.state}, merged: ${merged}, closedWithoutMerge: ${closedWithoutMerge})`,
-      category: "sync",
-      level: "info"
-    });
-
-    return {
-      exists: true,
-      merged,
-      isOpen,
-      closedWithoutMerge,
-      prNumber: pr.number,
-      prUrl,
-      mergeSha: pr.merge_commit_sha || undefined
-    };
+    const [student, handout] = await Promise.all([
+      getRepoTree(studentRepoFullName, studentSha, scope),
+      getRepoTree(templateRepo, toSha, scope)
+    ]);
+    return !student.truncated && !handout.truncated && treeHoldsHandout(student.entries, handout.entries);
   } catch (error) {
     scope?.addBreadcrumb({
-      message: `Error checking for existing PR: ${error}`,
+      message: `Could not compare ${studentRepoFullName}@${studentSha} with the whole handout: ${error}`,
       category: "sync",
       level: "warning"
     });
-    return null;
+    return false;
   }
 }
 
+/** One entry of `GET /repos/{owner}/{repo}/pulls`, as far as this module reads it. */
+export interface ListedPullRequest {
+  number: number;
+  html_url: string;
+  state: string;
+  merged_at: string | null;
+  merge_commit_sha: string | null;
+  user: { login: string; type: string } | null;
+  head: { ref: string; sha: string; repo: { full_name: string } | null };
+  base: { ref: string; repo: { full_name: string; default_branch: string } };
+}
+
 /**
- * Attempt to auto-merge a pull request
+ * Throws, so that the sync is tried again, unless `current` is the default branch that the sync worked with. Somebody can
+ * change it during a sync, and what was delivered to the earlier one doesn't count then.
+ */
+function assertSameDefaultBranch(repoFullName: string, expected: string, current: string | undefined): void {
+  if (current === expected) return;
+  throw new SyncRedeliveryError(
+    `The default branch of ${repoFullName} was ${expected} when the sync started and is ${current ?? "unknown"} now, so ` +
+      `the update isn't known to be delivered`,
+    "branch_moved_before_pr"
+  );
+}
+
+/** `assertSameDefaultBranch` with the default branch that GitHub reports now. */
+async function assertDefaultBranchUnchanged(
+  repoFullName: string,
+  expected: string,
+  scope?: Sentry.Scope
+): Promise<void> {
+  const octokit = await github.getOctoKit(repoFullName, scope);
+  if (!octokit) throw new Error(`No octokit found for repository ${repoFullName}`);
+  const [owner, repo] = repoFullName.split("/");
+  const { data } = await octokit.request("GET /repos/{owner}/{repo}", { owner, repo });
+  assertSameDefaultBranch(repoFullName, expected, data.default_branch);
+}
+
+/**
+ * The last check of a result that says the update is in the default branch. That branch still has to be `expected`, and
+ * `inspectedSha`, the commit that the result was read from, still has to be in it: somebody can have reset the branch
+ * since, and then what was seen there is gone. Checks nothing for the E2E repositories, which GitHub doesn't have.
+ */
+async function assertStillInDefaultBranch(
+  repoFullName: string,
+  expected: string,
+  inspectedSha: string | undefined,
+  scope?: Sentry.Scope
+): Promise<void> {
+  if (inspectedSha === undefined) return await assertDefaultBranchUnchanged(repoFullName, expected, scope);
+  const head = await github.getDefaultBranchHead(repoFullName, scope);
+  if (!head) return;
+  assertSameDefaultBranch(repoFullName, expected, head.branch);
+  const octokit = await github.getOctoKit(repoFullName, scope);
+  if (!octokit) throw new Error(`No octokit found for repository ${repoFullName}`);
+  if (await isFirstParentAncestor(octokit, repoFullName, inspectedSha, head.sha, scope)) return;
+  scope?.setTag("sync_inspected_head_discarded", "true");
+  throw new SyncRedeliveryError(
+    `The sync found the update in ${repoFullName} at ${inspectedSha.substring(0, 7)}, which is no longer in ` +
+      `${expected}, now at ${head.sha.substring(0, 7)}`,
+    "branch_moved_before_pr"
+  );
+}
+
+/** Every pull request, open or closed, from `branchName` in the repository itself, newest first. */
+async function listPullRequestsFrom(
+  repoFullName: string,
+  branchName: string,
+  scope?: Sentry.Scope
+): Promise<ListedPullRequest[]> {
+  const octokit = await github.getOctoKit(repoFullName, scope);
+  if (!octokit) throw new Error(`No octokit found for repository ${repoFullName}`);
+  const [owner, repo] = repoFullName.split("/");
+  const { data } = await octokit.request("GET /repos/{owner}/{repo}/pulls", {
+    owner,
+    repo,
+    head: `${owner}:${branchName}`,
+    state: "all",
+    per_page: 100
+  });
+  // A fork in the same organization can have a branch of the same name.
+  return data.filter(
+    (pr) => pr.head.ref === branchName && pr.head.repo?.full_name.toLowerCase() === repoFullName.toLowerCase()
+  );
+}
+
+/**
+ * Whether a sync to `toSha` made this pull request: Pawtograder's GitHub App opened it, and its head is still the
+ * commit that the App wrote for `toSha`. Whoever can push can move the head of a pull request that the App opened, and
+ * another App, or a workflow of the student's, is a bot too. So the App's own login has to be the opener, and the author
+ * and the committer of the head. False when that login can't be read.
+ */
+async function isMadeBySync(
+  repoFullName: string,
+  pr: ListedPullRequest,
+  toSha: string,
+  scope?: Sentry.Scope
+): Promise<boolean> {
+  const slug = await github.getAppSlug(scope);
+  if (!isAppBotLogin(pr.user?.login, slug)) return false;
+  const octokit = await github.getOctoKit(repoFullName, scope);
+  if (!octokit) throw new Error(`No octokit found for repository ${repoFullName}`);
+  const [owner, repo] = repoFullName.split("/");
+  const { data } = await octokit.request("GET /repos/{owner}/{repo}/commits/{ref}", { owner, repo, ref: pr.head.sha });
+  const commit = toSyncBranchCommit(data);
+  return isOurSyncCommit(commit, slug) && commit.subject.trim() === syncCommitSubject(toSha);
+}
+
+/** The subject of the commit that a sync to `toSha` writes. */
+function syncCommitSubject(toSha: string): string {
+  return `${SYNC_COMMIT_MESSAGE_PREFIX} ${toSha.substring(0, 7)}`;
+}
+
+/**
+ * The pull request among `pulls` (from `listPullRequestsFrom`) that a sync may continue with instead of making one. It
+ * merges into the default branch, and is either the one the repository's row records, or, with none recorded, an open
+ * one that `isMadeBySync` confirms: then a sync died before it recorded it. Anybody who can push can open one from a
+ * branch of that name, and recording it would make its merge count as the handout's delivery.
+ *
+ * Any other merged one is left out, because its branch name is all that connects it to the sync. So is one that was
+ * closed without merging: the sync makes a new one.
+ */
+async function continuableSyncPullRequest(
+  pulls: readonly ListedPullRequest[],
+  branchName: string,
+  recorded: RecordedSyncPullRequest,
+  defaultBranch: string,
+  isMadeBySync: (pr: ListedPullRequest) => Promise<boolean>
+): Promise<ListedPullRequest | undefined> {
+  const intoDefault = pulls.filter((pr) => pr.base.ref === defaultBranch);
+  if (recorded.pr_number === undefined) {
+    // GitHub allows one open pull request for each pair of branches.
+    const open = intoDefault.find((pr) => pr.state === "open");
+    return open && (await isMadeBySync(open)) ? open : undefined;
+  }
+  return intoDefault.find(
+    (pr) =>
+      pr.number === recorded.pr_number &&
+      recorded.branch_name === branchName &&
+      (pr.state === "open" || pr.merged_at !== null)
+  );
+}
+
+/**
+ * What a sync reports about a pull request it found by branch name instead of making it. Which commit the pull request
+ * holds and which files its own sync left to the student aren't known here, so neither is claimed.
+ */
+export function foundPullRequestResult(
+  pr: Pick<ListedPullRequest, "number" | "html_url" | "merged_at" | "merge_commit_sha">
+): SyncResult {
+  const merged = pr.merged_at !== null;
+  return {
+    success: true,
+    pr_number: pr.number,
+    pr_url: pr.html_url,
+    merged,
+    ...(merged ? { merge_sha: pr.merge_commit_sha ?? undefined } : {})
+  };
+}
+
+/**
+ * Attempt to auto-merge a pull request into `defaultBranch` whose head is still `expectedHead`, the commit the caller
+ * built. Throws a `SyncRedeliveryError`, and merges nothing, when somebody pointed it at another branch or when
+ * `defaultBranch` isn't the repository's default one any more: merging it would deliver nothing.
  */
 export async function attemptAutoMerge(
   repoFullName: string,
   prNumber: number,
-  scope?: Sentry.Scope
+  expectedHead: string,
+  defaultBranch: string,
+  scope?: Sentry.Scope,
+  lease?: LeaseGuard,
+  testOnly: { octokit?: Awaited<ReturnType<typeof github.getOctoKit>> } = {}
 ): Promise<{ merged: boolean; mergeSha?: string }> {
-  const octokit = await github.getOctoKit(repoFullName, scope);
-  if (!octokit) {
+  const unguarded = testOnly.octokit ?? (await github.getOctoKit(repoFullName, scope));
+  if (!unguarded) {
     throw new Error(`No octokit found for repository ${repoFullName}`);
   }
+  const octokit = octokitUnderLease(unguarded, lease);
 
   const [owner, repo] = repoFullName.split("/");
 
@@ -2681,21 +2757,33 @@ export async function attemptAutoMerge(
     pull_number: prNumber
   });
 
+  assertSameDefaultBranch(repoFullName, defaultBranch, pr.base.repo?.default_branch);
+  if (pr.base.ref !== defaultBranch) {
+    scope?.setTag("sync_pr_wrong_base", pr.base.ref);
+    scope?.addBreadcrumb({
+      message: `Auto-merge refused for ${repoFullName} PR #${prNumber}: it merges into ${pr.base.ref}, not ${defaultBranch}`,
+      category: "sync",
+      level: "warning"
+    });
+    throw new SyncRedeliveryError(
+      `Sync PR #${prNumber} for ${repoFullName} merges into ${pr.base.ref} instead of ${defaultBranch}`,
+      "branch_moved_before_pr"
+    );
+  }
   if (!pr.mergeable) {
     return { merged: false };
   }
 
-  // Merge the head we just read, not whatever the head is by the time this request arrives. A
-  // student pushing to the branch between the two calls gets a 409 here instead of having their
-  // commit merged by a run that never saw it, which is the same reason
-  // assignment-sync-autograder-workflow passes a blob sha to its rollback delete.
+  // Merge the commit this sync built, not the head just read: a student can have pushed to the branch
+  // before that read too. GitHub answers 409 then, and their commit waits for a person instead of being
+  // merged by a run that never saw it.
   try {
     const { data: mergeResult } = await octokit.request("PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge", {
       owner,
       repo,
       pull_number: prNumber,
       merge_method: "merge",
-      sha: pr.head.sha
+      sha: expectedHead
     });
 
     return { merged: true, mergeSha: mergeResult.sha };
@@ -2891,6 +2979,13 @@ export async function syncRepositoryToHandout(params: {
   templateRepo: string;
   fromSha: string | null;
   toSha: string;
+  /**
+   * Whether the repository is known to hold all of `fromSha` (`syncStart`). Unless it is, delivering the changes since
+   * `fromSha` doesn't show that the repository holds all of `toSha`, and only a comparison of the whole trees does.
+   */
+  fromVerifiedHandout?: boolean;
+  /** The pull request that the repository's row records, from its `sync_data`. */
+  recordedPullRequest?: RecordedSyncPullRequest;
   syncedRepoSha: string | null;
   adminSupabase: SupabaseClient<Database>;
   autoMerge?: boolean;
@@ -2902,15 +2997,22 @@ export async function syncRepositoryToHandout(params: {
    * `classifyHandoutDirection` in github-async-worker.
    */
   diffStrategy?: HandoutDiffStrategy;
+  /**
+   * The repository's lease. Checked after each wait for a rate limit and around every write. When it is lost this
+   * throws `RepositoryLeaseLostError`, and never returns a result: another job may be writing by then.
+   */
+  lease?: LeaseGuard;
 }): Promise<SyncResult> {
   const org = params.repositoryFullName.split("/")[0];
   const limiter = getSyncLimiter(org);
-  const { adminSupabase } = params;
+  const { adminSupabase, lease } = params;
   const createContentLimiter = getCreateContentLimiter(org);
   console.log("Waiting for outer sync limiter to be available", org);
-  return await limiter.schedule(async () => {
+  const result = await limiter.schedule(async () => {
+    lease?.assertHeld();
     console.log("Waiting for inner sync limiter to be available", org);
-    return await createContentLimiter.schedule(async () => {
+    return await createContentLimiter.schedule(async (): Promise<SyncResult> => {
+      lease?.assertHeld();
       // Wrap the sync operation in the rate limiter
       // Named fields only: `params` carries `adminSupabase`, and logging the client prints the
       // service_role key (its `supabaseKey` and the Authorization/apikey headers) into the logs.
@@ -2928,6 +3030,8 @@ export async function syncRepositoryToHandout(params: {
         templateRepo,
         fromSha,
         toSha,
+        fromVerifiedHandout = false,
+        recordedPullRequest = {},
         syncedRepoSha,
         autoMerge = true,
         waitBeforeMerge = 2000,
@@ -2953,10 +3057,72 @@ export async function syncRepositoryToHandout(params: {
         // Get changed files (with caching)
         const changedFiles = await getChangedFiles(templateRepo, fromSha, toSha, scope, diffStrategy);
 
+        const branchName = `sync-to-${toSha.substring(0, 7)}`;
+
+        /**
+         * Whether the branch at `head`, or that the merge `head` went into, had all of `fromSha`. That came with
+         * `syncedRepoSha`, so it counts only where the branch itself was at that commit: another one can have become the
+         * default one since, or somebody can have replaced its history. A merge of a sync's commit, this sync's or an
+         * earlier one's, brings `syncedRepoSha` along without its files, so only first parents count.
+         */
+        const hadFromHandout = async (head: string | undefined): Promise<boolean> => {
+          if (!fromVerifiedHandout || syncedRepoSha === null || !head) return false;
+          const octokit = await github.getOctoKit(repositoryFullName, scope);
+          if (!octokit) throw new Error(`No octokit found for repository ${repositoryFullName}`);
+          return await isFirstParentAncestor(octokit, repositoryFullName, syncedRepoSha, head, scope);
+        };
+
+        /**
+         * The claim that the repository holds all of `toSha` at `repoSha`. `isComplete` says that `fromSha` was there in
+         * full (`hadFromHandout`, asked about `repoSha` itself) and that every change since is. Otherwise only the whole
+         * trees are proof.
+         *
+         * Every result that says the update is in `branch` goes through here, verified or not. It throws when `branch`
+         * isn't the default one any more or no longer has `repoSha`, so that nothing is recorded. That is checked last,
+         * because collecting the evidence takes long enough for somebody to change or reset it.
+         */
+        const verifiedDelivery = async (branch: string, repoSha: string | undefined, isComplete: boolean) => {
+          const isWhole =
+            repoSha !== undefined &&
+            (isComplete || (await repoHoldsWholeHandout(repositoryFullName, repoSha, templateRepo, toSha, scope)));
+          await assertStillInDefaultBranch(repositoryFullName, branch, repoSha, scope);
+          return isWhole ? { verified_delivered_handout_sha: toSha } : {};
+        };
+
+        /**
+         * Whether the commit has every change of a file mode since `fromSha`. In each of `otherModePaths` its mode is
+         * not known to be the handout's. That is the student's own choice where the handout's mode didn't change.
+         * Anywhere else, or where the earlier mode isn't known, a change can be missing.
+         */
+        const hasEveryModeChange = async (otherModePaths: string[]): Promise<boolean> => {
+          if (otherModePaths.length === 0) return true;
+          if (!fromSha) return false;
+          try {
+            const { entries } = await getRepoTree(templateRepo, fromSha, scope);
+            const modes = new Map(changedFiles.map((f) => [f.path, f.mode]));
+            return otherModePaths.every((path) => hasSameMode(entries.get(path), modes.get(path)));
+          } catch (error) {
+            scope?.addBreadcrumb({
+              message: `Could not read the earlier file modes of ${templateRepo}@${fromSha}: ${error}`,
+              category: "sync",
+              level: "warning"
+            });
+            return false;
+          }
+        };
+
         if (changedFiles.length === 0) {
+          // Nothing to write, but the default branch needn't be the one that the last sync delivered to. Undefined for the
+          // E2E repositories, which GitHub doesn't have: nothing is verified for those.
+          const head = await github.getDefaultBranchHead(repositoryFullName, scope);
+          const delivery = head ? await verifiedDelivery(head.branch, head.sha, await hadFromHandout(head.sha)) : {};
           return {
             success: true,
-            no_changes: true
+            no_changes: true,
+            // The verified handout and the commit that has it are recorded together. With the commit of the last sync,
+            // which can be another branch's, a later sync would take that branch to have this handout.
+            ...(head && delivery.verified_delivered_handout_sha ? { repo_head_sha: head.sha } : {}),
+            ...delivery
           };
         }
 
@@ -3026,10 +3192,11 @@ export async function syncRepositoryToHandout(params: {
           // matches the target, so this is an ordinary no_changes and recording the repo as
           // synced is correct, because the content really is there.
           //
-          // `getDefaultBranchHeadSha` returns undefined under the E2E GitHub stub and for
+          // `getDefaultBranchHead` returns undefined under the E2E GitHub stub and for
           // the suffixed E2E repo names that do not exist on GitHub. No head means no second
           // opinion, so the update is reported blocked, which is the conservative direction.
-          const headSha = await github.getDefaultBranchHeadSha(repositoryFullName, scope);
+          const head = await github.getDefaultBranchHead(repositoryFullName, scope);
+          const headSha = head?.sha;
           const stillDiffering = headSha
             ? await findStudentModifiedFiles(
                 repositoryFullName,
@@ -3040,7 +3207,9 @@ export async function syncRepositoryToHandout(params: {
                 scope,
                 // Same exemption as the classification above: a deletion the repository has
                 // already satisfied is not a path that still differs.
-                removedPaths
+                removedPaths,
+                // A mode that a truncated listing left out can be the one thing this update changes.
+                "differs"
               )
             : new Map(unresolvedPaths.map((path) => [path, "content_differs" as UnresolvedReason]));
           if (stillDiffering.size === 0) {
@@ -3060,7 +3229,8 @@ export async function syncRepositoryToHandout(params: {
               // repository at this exact sha to conclude the paths already match, so the pair
               // it records describes a state that was really there. Re-reading the head to
               // fill this in would be a different commit and a different claim.
-              repo_head_sha: headSha
+              repo_head_sha: headSha,
+              ...(head ? await verifiedDelivery(head.branch, head.sha, await hadFromHandout(head.sha)) : {})
             };
           }
 
@@ -3144,11 +3314,107 @@ export async function syncRepositoryToHandout(params: {
           });
         }
 
-        const branchName = `sync-to-${toSha.substring(0, 7)}`;
+        /** Deletes the sync's branch if it is still at `expectedHead`, a commit that a sync wrote. Otherwise it stays. */
+        const deleteOwnBranch = async (expectedHead: string) => {
+          const unguarded = await github.getOctoKit(repositoryFullName, scope);
+          if (!unguarded) return;
+          const octokit = octokitUnderLease(unguarded, lease);
+          await updateRefWithExpectedHead(octokit, repositoryFullName, branchName, expectedHead, GIT_NULL_OID, scope);
+        };
+
+        // The default branch and its head, read once. A fork has its upstream's default branch, which needn't be `main`.
+        // Undefined for the E2E repositories, which GitHub doesn't have.
+        const defaultHead = await github.getDefaultBranchHead(repositoryFullName, scope);
+        const defaultBranch = defaultHead?.branch || "main";
+
+        /**
+         * The head of the default branch, read now, once it is known to have this update: the branch itself was at
+         * `commitSha`, or it has the handout's version of every changed file (`isInSync`). Otherwise throws, so that the
+         * sync is tried again and the handout isn't recorded. A merge that has the commit as its second parent only is
+         * no proof: `git merge -s ours` keeps none of its files.
+         */
+        const confirmInDefaultBranch = async (commitSha: string | undefined) => {
+          const head = await github.getDefaultBranchHead(repositoryFullName, scope);
+          if (head && head.branch === defaultBranch) {
+            if (await isRepoAlreadyInSync(repositoryFullName, templateRepo, changedFiles, toSha, scope, head.sha)) {
+              return { headSha: head.sha, isInSync: true };
+            }
+            const octokit = await github.getOctoKit(repositoryFullName, scope);
+            if (octokit && (await isFirstParentAncestor(octokit, repositoryFullName, commitSha, head.sha, scope))) {
+              return { headSha: head.sha, isInSync: false };
+            }
+          }
+          throw new SyncRedeliveryError(
+            `GitHub found no commits between ${defaultBranch} and ${branchName} in ${repositoryFullName}, but the ` +
+              `update isn't known to be in ${defaultBranch}; the branch moved after the commit was made`,
+            "branch_moved_before_pr"
+          );
+        };
+
+        /**
+         * Throws, so that the sync is tried again, unless the merge is in the default branch. GitHub merges into whatever
+         * branch the pull request has at that moment, and somebody can have pointed it at another one since it was read.
+         */
+        const confirmMergeInDefaultBranch = async (prNumber: number, mergeSha: string | undefined) => {
+          const head = await github.getDefaultBranchHead(repositoryFullName, scope);
+          // The E2E repositories, which GitHub doesn't have.
+          if (!head) return;
+          assertSameDefaultBranch(repositoryFullName, defaultBranch, head.branch);
+          const octokit = await github.getOctoKit(repositoryFullName, scope);
+          if (octokit && (await isFirstParentAncestor(octokit, repositoryFullName, mergeSha, head.sha, scope))) return;
+          throw new SyncRedeliveryError(
+            `Sync PR #${prNumber} for ${repositoryFullName} was merged as ${mergeSha ?? "an unknown commit"}, which isn't ` +
+              `in ${defaultBranch}`,
+            "branch_moved_before_pr"
+          );
+        };
 
         // RESILIENCE CHECK 1: Check for existing PR with this branch name FIRST
         // This must happen before any branch deletion to avoid closing open PRs
-        const existingPR = await findExistingSyncPR(repositoryFullName, branchName, scope);
+        let branchPulls: ListedPullRequest[] | null = null;
+        try {
+          branchPulls = await listPullRequestsFrom(repositoryFullName, branchName, scope);
+        } catch (error) {
+          scope?.addBreadcrumb({
+            message: `Error checking for existing PR: ${error}`,
+            category: "sync",
+            level: "warning"
+          });
+        }
+        // About the head read above. What a merge delivers is judged by the merge.
+        const isFromHandoutIn = await hadFromHandout(defaultHead?.sha);
+        let existingPR = await continuableSyncPullRequest(
+          branchPulls ?? [],
+          branchName,
+          recordedPullRequest,
+          defaultBranch,
+          (pr) => isMadeBySync(repositoryFullName, pr, toSha, scope)
+        );
+        let baseAncestryConfirmed = false;
+        if (existingPR && existingPR.merged_at !== null) {
+          // Read again, because the pull request can have been merged after the head above was read.
+          const mergedHead = await github.getDefaultBranchHead(repositoryFullName, scope);
+          if (mergedHead) assertSameDefaultBranch(repositoryFullName, defaultBranch, mergedHead.branch);
+          const octokit = await github.getOctoKit(repositoryFullName, scope);
+          if (!octokit) throw new Error(`No octokit found for repository ${repositoryFullName}`);
+          const evidence = await confirmSyncMerge(octokit, existingPR, recordedPullRequest, mergedHead, scope);
+          baseAncestryConfirmed = evidence.baseAncestryConfirmed;
+          if (!evidence.mergeOnDefaultBranch) {
+            // Somebody reset the branch since, so the merge delivered nothing. This sync makes its own pull request.
+            scope?.setTag("sync_pr_merge_discarded", "true");
+            // Only while the branch is still at the head read above. When the reset came after that, the head can be the
+            // discarded merge itself, and the check below would find the update there. The next attempt reads it again.
+            if (mergedHead && mergedHead.sha !== defaultHead?.sha) {
+              throw new SyncRedeliveryError(
+                `The merge of sync PR #${existingPR.number} is no longer in ${defaultBranch} of ${repositoryFullName}, ` +
+                  `which moved from ${defaultHead?.sha.substring(0, 7) ?? "an unknown commit"} to ` +
+                  `${mergedHead.sha.substring(0, 7)} during the sync`,
+                "branch_moved_before_pr"
+              );
+            }
+            existingPR = undefined;
+          }
+        }
 
         // RESILIENCE CHECK 2: Check if student repo is already in sync with template
         // This handles cases where a previous PR was merged but our database wasn't updated.
@@ -3158,20 +3424,14 @@ export async function syncRepositoryToHandout(params: {
         // state; and the caller of THIS function records the answer, advancing
         // synced_handout_sha while synced_repo_sha stays behind. Both halves of that pair have
         // to describe the same commit or the next sync classifies against a tree that predates
-        // the content it is looking at. `getDefaultBranchHeadSha` answers undefined under the
+        // the content it is looking at. `getDefaultBranchHead` answers undefined under the
         // E2E stub and for the suffixed E2E repo names, and then there is nothing to pin and
-        // nothing to record: the check falls back to the branch name and the caller leaves the
-        // baseline where it is.
-        const pinnedRepoHead = await github.getDefaultBranchHeadSha(repositoryFullName, scope);
-        scope?.setTag("already_in_sync_ref", pinnedRepoHead ?? "main");
-        const alreadyInSync = await isRepoAlreadyInSync(
-          repositoryFullName,
-          templateRepo,
-          changedFiles,
-          toSha,
-          scope,
-          pinnedRepoHead ?? "main"
-        );
+        // nothing to record, so the repository doesn't count as in sync.
+        const pinnedRepoHead = defaultHead?.sha;
+        scope?.setTag("already_in_sync_ref", pinnedRepoHead ?? "none");
+        const alreadyInSync =
+          pinnedRepoHead !== undefined &&
+          (await isRepoAlreadyInSync(repositoryFullName, templateRepo, changedFiles, toSha, scope, pinnedRepoHead));
 
         if (alreadyInSync) {
           scope?.addBreadcrumb({
@@ -3180,43 +3440,32 @@ export async function syncRepositoryToHandout(params: {
             level: "info"
           });
 
-          // If there's an existing merged PR, return its info so DB can be updated
-          if (existingPR?.exists && existingPR.merged) {
+          // The recorded PR was merged but the row wasn't updated: return its info so DB can be updated. The files were
+          // seen at the head, and needn't have been there at the PR's merge, so the head is the commit to record.
+          if (existingPR && existingPR.merged_at !== null) {
             return {
-              success: true,
-              pr_number: existingPR.prNumber,
-              pr_url: existingPR.prUrl,
-              merged: true,
-              merge_sha: existingPR.mergeSha
+              ...foundPullRequestResult(existingPR),
+              repo_head_sha: pinnedRepoHead,
+              ...(await verifiedDelivery(defaultBranch, pinnedRepoHead, isFromHandoutIn))
             };
           }
 
           // If there's an open PR but repo is in sync, the PR is stale
           // Don't delete the branch - let the PR remain for visibility
           // Just report no changes needed
-          if (existingPR?.exists && !existingPR.merged) {
+          if (existingPR) {
             scope?.addBreadcrumb({
-              message: `Repository in sync but has open PR #${existingPR.prNumber} - may need manual review`,
+              message: `Repository in sync but has open PR #${existingPR.number} - may need manual review`,
               category: "sync",
               level: "warning"
             });
           }
 
-          // Only clean up branch if NO PR exists (safe to delete)
-          if (!existingPR?.exists) {
-            const octokit = await github.getOctoKit(repositoryFullName, scope);
-            if (octokit) {
-              const [owner, repo] = repositoryFullName.split("/");
-              try {
-                await octokit.request("DELETE /repos/{owner}/{repo}/git/refs/{ref}", {
-                  owner,
-                  repo,
-                  ref: `heads/${branchName}`
-                });
-              } catch {
-                // Branch doesn't exist, which is fine
-              }
-            }
+          // A branch without a pull request is deleted only when it is the recorded one, at the commit the sync left
+          // there. Any other can hold a student's commits.
+          const recordedHead = recordedPullRequest.pr_head_sha;
+          if (branchPulls?.length === 0 && recordedPullRequest.branch_name === branchName && recordedHead) {
+            await deleteOwnBranch(recordedHead);
           }
 
           return {
@@ -3226,53 +3475,31 @@ export async function syncRepositoryToHandout(params: {
             // baseline pair together. Undefined when the head could not be pinned, which the
             // caller reads as "leave the baseline alone" rather than re-reading a head this
             // decision was never made from.
-            repo_head_sha: pinnedRepoHead
+            repo_head_sha: pinnedRepoHead,
+            ...(await verifiedDelivery(defaultBranch, pinnedRepoHead, isFromHandoutIn))
           };
         }
 
-        if (existingPR?.exists) {
-          if (existingPR.merged) {
-            // PR was already merged! Just return success so the database can be updated
-            scope?.addBreadcrumb({
-              message: `Found already-merged PR #${existingPR.prNumber} for ${repositoryFullName}`,
-              category: "sync",
-              level: "info"
-            });
-            return {
-              success: true,
-              pr_number: existingPR.prNumber,
-              pr_url: existingPR.prUrl,
-              merged: true,
-              merge_sha: existingPR.mergeSha
-            };
-          } else if (existingPR.isOpen) {
-            // PR exists and is still open - return its info so caller knows the state
-            scope?.addBreadcrumb({
-              message: `Found open PR #${existingPR.prNumber} for ${repositoryFullName}`,
-              category: "sync",
-              level: "info"
-            });
-            return {
-              success: true,
-              pr_number: existingPR.prNumber,
-              pr_url: existingPR.prUrl,
-              merged: false
-            };
-          } else if (existingPR.closedWithoutMerge) {
-            // PR was closed without merge - we need to create a new PR
-            // The branch will be recreated below, and a new PR will be opened
-            scope?.addBreadcrumb({
-              message: `Found closed-without-merge PR #${existingPR.prNumber} for ${repositoryFullName} - will create new PR`,
-              category: "sync",
-              level: "info"
-            });
-            // Fall through to create new branch and PR
-          }
+        if (existingPR) {
+          // Open, or the recorded one, merged. The check above didn't find the handout's files in the repository.
+          scope?.addBreadcrumb({
+            message: `Continuing with ${existingPR.state} PR #${existingPR.number} for ${repositoryFullName}`,
+            category: "sync",
+            level: "info"
+          });
+          const found = foundPullRequestResult(existingPR);
+          if (!found.merged) return found;
+          // The student's own lines can be next to the handout's, so only the record of what the pull request holds
+          // tells whether its merge delivered the handout. The webhook for the merge does nothing once this is recorded,
+          // so it has to be judged here, as the webhook would.
+          await assertStillInDefaultBranch(repositoryFullName, defaultBranch, found.merge_sha, scope);
+          const isDelivered = deliveredHandoutSha(existingPR, recordedPullRequest, { baseAncestryConfirmed }) === toSha;
+          return { ...found, ...(isDelivered ? { verified_delivered_handout_sha: toSha } : {}) };
         }
 
         // Create branch and commit based on the baseline (Student_orig)
         // This enables proper 3-way merging when the PR targets current main
-        const commitMessage = `${SYNC_COMMIT_MESSAGE_PREFIX} ${toSha.substring(0, 7)}
+        const commitMessage = `${syncCommitSubject(toSha)}
 
 This commit was automatically generated by an instructor to sync
 changes from the template repository.
@@ -3297,9 +3524,12 @@ ${syncableFiles.map((f) => `- ${f.path}`).join("\n")}`;
             scope,
             templateRepo,
             toSha,
-            studentModified
+            studentModified,
+            lease
           );
-        const { unresolved, committed } = isHeavySync ? await withHeavySyncLock(runCommit) : await runCommit();
+        const { unresolved, committed, commitSha, otherModePaths } = isHeavySync
+          ? await withHeavySyncLock(runCommit)
+          : await runCommit();
 
         // Every file was left to the student after all, so there is nothing to open a pull
         // request about. Report it the same way the pre-flight would have, rather than
@@ -3307,6 +3537,17 @@ ${syncableFiles.map((f) => `- ${f.path}`).join("\n")}`;
         if (!committed) {
           return await blockedByStudentChanges(unresolved.map((f) => f.path));
         }
+
+        const isComplete = isFromHandoutIn && (await hasEveryModeChange(otherModePaths));
+        /** What is recorded about the pull request of this commit. `isWhole` is `isComplete`, or that of its merge. */
+        const written = (isWhole: boolean) => ({
+          pr_head_sha: commitSha,
+          base_branch: defaultBranch,
+          from_repo_sha: baselineSha,
+          ...(unresolved.length === 0 && isWhole ? { verifiable_delivery: true } : {})
+        });
+        /** `isComplete` for the branch that the merge `sha` went into, whose history can have been replaced since. */
+        const isCompleteAt = async (sha: string | undefined) => isComplete && (await hadFromHandout(sha));
 
         // A sync that left files to the student is a sync with work still in it. The PR
         // has to stay open for them to finish, whatever the caller asked for.
@@ -3344,11 +3585,12 @@ ${syncableFiles.map((f) => `- ${f.path}`).join("\n")}`;
           prNumber = await createPullRequest(
             repositoryFullName,
             branchName,
-            "main",
+            defaultBranch,
             prTitle,
             prBody,
             adminSupabase,
-            scope
+            scope,
+            lease
           );
           prUrl = `https://github.com/${repositoryFullName}/pull/${prNumber}`;
         } catch (error) {
@@ -3356,6 +3598,9 @@ ${syncableFiles.map((f) => `- ${f.path}`).join("\n")}`;
 
           // Handle case where there are no commits between branches (repo already up to date)
           if (errorMessage.includes("No commits between")) {
+            // GitHub compared the branch as it stands now, which somebody can have moved since the commit was made.
+            // So this alone is no proof that the update is in the default branch.
+            const { headSha, isInSync } = await confirmInDefaultBranch(commitSha);
             scope?.addBreadcrumb({
               message: `No commits between branches - repository already up to date`,
               category: "sync",
@@ -3363,23 +3608,22 @@ ${syncableFiles.map((f) => `- ${f.path}`).join("\n")}`;
             });
 
             // Clean up the branch we created
-            const octokit = await github.getOctoKit(repositoryFullName, scope);
-            if (octokit) {
-              const [owner, repo] = repositoryFullName.split("/");
-              try {
-                await octokit.request("DELETE /repos/{owner}/{repo}/git/refs/{ref}", {
-                  owner,
-                  repo,
-                  ref: `heads/${branchName}`
-                });
-              } catch {
-                // Ignore cleanup errors
-              }
-            }
+            if (commitSha) await deleteOwnBranch(commitSha);
 
+            const isLeftToStudent = !isInSync && unresolved.length > 0;
+            if (isLeftToStudent) await assertStillInDefaultBranch(repositoryFullName, defaultBranch, headSha, scope);
             return {
               success: true,
-              no_changes: true
+              no_changes: true,
+              repo_head_sha: headSha,
+              ...(isLeftToStudent
+                ? { unresolved_paths: unresolved.map((f) => f.path) }
+                : // Commits after this one can have undone it, so the head counts only when it was compared or is it.
+                  await verifiedDelivery(
+                    defaultBranch,
+                    headSha,
+                    (isInSync || (headSha === commitSha && isComplete)) && (await hadFromHandout(headSha))
+                  ))
             };
           }
 
@@ -3392,22 +3636,26 @@ ${syncableFiles.map((f) => `- ${f.path}`).join("\n")}`;
             });
 
             // Look up the existing PR
-            const existingPRAfterError = await findExistingSyncPR(repositoryFullName, branchName, scope);
-            if (existingPRAfterError?.exists) {
-              if (existingPRAfterError.merged) {
-                return {
-                  success: true,
-                  pr_number: existingPRAfterError.prNumber,
-                  pr_url: existingPRAfterError.prUrl,
-                  merged: true,
-                  merge_sha: existingPRAfterError.mergeSha
-                };
-              } else {
-                // Use the existing PR
-                prNumber = existingPRAfterError.prNumber!;
-                prUrl = existingPRAfterError.prUrl!;
-                // Continue to auto-merge attempt below
-              }
+            const pulls = (await listPullRequestsFrom(repositoryFullName, branchName, scope)).filter(
+              (pr) => pr.base.ref === defaultBranch
+            );
+            // Whoever opened it, it is this sync's only while its head is the commit just written.
+            const open = pulls.find((pr) => pr.state === "open" && pr.head.sha === commitSha);
+            const mergedOurs = pulls.find((pr) => pr.merged_at !== null && pr.head.sha === commitSha);
+            if (open) {
+              // Continue to auto-merge attempt below
+              prNumber = open.number;
+              prUrl = open.html_url;
+            } else if (mergedOurs) {
+              const mergedAt = mergedOurs.merge_commit_sha ?? undefined;
+              await confirmMergeInDefaultBranch(mergedOurs.number, mergedAt);
+              const isWhole = await isCompleteAt(mergedAt);
+              const delivery = await verifiedDelivery(defaultBranch, mergedAt, isWhole);
+              return {
+                ...foundPullRequestResult(mergedOurs),
+                ...written(isWhole),
+                ...(unresolved.length > 0 ? { unresolved_paths: unresolved.map((f) => f.path) } : delivery)
+              };
             } else {
               // Couldn't find the existing PR - re-throw the error
               throw error;
@@ -3422,13 +3670,23 @@ ${syncableFiles.map((f) => `- ${f.path}`).join("\n")}`;
         let merged = false;
         let mergeSha: string | undefined;
 
-        if (effectiveAutoMerge) {
+        // Without the commit there is nothing to pin the merge to.
+        if (effectiveAutoMerge && commitSha) {
           // Wait for GitHub to update mergeable state
           await new Promise((resolve) => setTimeout(resolve, waitBeforeMerge));
-          const mergeResult = await attemptAutoMerge(repositoryFullName, prNumber, scope);
+          const mergeResult = await attemptAutoMerge(
+            repositoryFullName,
+            prNumber,
+            commitSha,
+            defaultBranch,
+            scope,
+            lease
+          );
           merged = mergeResult.merged;
           mergeSha = mergeResult.mergeSha;
+          if (merged) await confirmMergeInDefaultBranch(prNumber, mergeSha);
         }
+        const isWhole = merged ? await isCompleteAt(mergeSha) : isComplete;
 
         return {
           success: true,
@@ -3436,6 +3694,8 @@ ${syncableFiles.map((f) => `- ${f.path}`).join("\n")}`;
           pr_url: prUrl,
           merged,
           merge_sha: mergeSha,
+          ...written(isWhole),
+          ...(merged && unresolved.length === 0 ? await verifiedDelivery(defaultBranch, mergeSha, isWhole) : {}),
           // The partial outcome carries this as well as the fully blocked one. Some of the
           // instructor's changes were not delivered here either, and without this the only
           // record of which ones is the pull request body. The moment it is merged the row
@@ -3443,6 +3703,8 @@ ${syncableFiles.map((f) => `- ${f.path}`).join("\n")}`;
           unresolved_paths: unresolved.length > 0 ? unresolved.map((f) => f.path) : undefined
         };
       } catch (error) {
+        // Not a failure of this sync, and not one to flatten: whatever it threw came from losing the lease.
+        lease?.assertHeld();
         if (github.isGitHubArchivedRepoError(error)) {
           throw error;
         }
@@ -3457,11 +3719,14 @@ ${syncableFiles.map((f) => `- ${f.path}`).join("\n")}`;
         return {
           success: false,
           error: error instanceof Error ? error.message : String(error),
-          terminal_reason: error instanceof TerminalSyncError ? error.reason : undefined
+          terminal_reason: error instanceof TerminalSyncError ? error.reason : undefined,
+          ...(error instanceof SyncRedeliveryError ? { redeliver_kind: error.kind } : {})
         };
       }
     });
   });
+  lease?.assertHeld();
+  return result;
 }
 
 /**

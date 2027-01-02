@@ -958,6 +958,37 @@ jobs:
           cache-to: |
             type=registry,ref=registry.work.ripley.cloud/pawtograder/edge-functions-buildcache:pr-${{ needs.meta.outputs.preview_id }},mode=max
             type=registry,ref=registry.work.ripley.cloud/pawtograder/edge-functions-buildcache:latest,mode=max
+      # The git worker (docs/operations/handout-sync-worker.md) shares the same
+      # Deno codebase and build prerequisites as edge-functions, so it reuses
+      # this checkout and is built only when values-preview.yaml enables it.
+      - name: Check whether the preview overlay enables the worker
+        id: worker
+        run: |
+          set -euo pipefail
+          enabled=$(awk '/^[^ #]/{s=($1=="handoutSyncWorker:")} s && /^  enabled:/{print $2}' \
+            charts/pawtograder/examples/values-preview.yaml)
+          echo "handoutSyncWorker.enabled=${enabled:-<unset>}"
+          if [ "$enabled" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::handoutSyncWorker is off in values-preview.yaml; skipping its image"
+          fi
+      - name: Build & push handout-sync-worker
+        uses: docker/build-push-action@v6
+        if: steps.worker.outputs.enabled == 'true'
+        with:
+          context: .
+          file: charts/pawtograder/images/handout-sync-worker/Dockerfile
+          push: true
+          tags: ${{ env.REGISTRY }}/${{ env.REPO_OWNER }}/handout-sync-worker:${{ needs.meta.outputs.tag }}
+          # Per-branch scoping — see the "Build & push web" step for rationale.
+          cache-from: |
+            type=registry,ref=registry.work.ripley.cloud/pawtograder/handout-sync-worker-buildcache:pr-${{ needs.meta.outputs.preview_id }}
+            type=registry,ref=registry.work.ripley.cloud/pawtograder/handout-sync-worker-buildcache:latest
+          cache-to: |
+            type=registry,ref=registry.work.ripley.cloud/pawtograder/handout-sync-worker-buildcache:pr-${{ needs.meta.outputs.preview_id }},mode=max
+            type=registry,ref=registry.work.ripley.cloud/pawtograder/handout-sync-worker-buildcache:latest,mode=max
 
   build-migrations:
     needs: [meta, gate]
@@ -1299,6 +1330,7 @@ jobs:
                 --set global.hostname="$HOSTNAME" \
                 --set web.image.tag="$TAG" \
                 --set edgeFunctions.image.tag="$TAG" \
+                --set handoutSyncWorker.image.tag="$TAG" \
                 --set migrations.image.tag="$TAG" \
                 --set seed.image.tag="$TAG" \
                 --set secrets.autogenerate=false \

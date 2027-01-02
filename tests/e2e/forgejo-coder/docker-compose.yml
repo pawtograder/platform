@@ -13,6 +13,7 @@ services:
       - "127.0.0.1:${FORGEJO_PORT:-3100}:${FORGEJO_PORT:-3100}"
       - "127.0.0.1:${CODER_PORT:-7080}:${CODER_PORT:-7080}"
       - "127.0.0.1:${FUNCTIONS_PORT:-3150}:${FUNCTIONS_PORT:-3150}"
+      - "127.0.0.1:${GIT_WORKER_PORT:-3190}:${GIT_WORKER_PORT:-3190}"
 
   forgejo:
     image: ghcr.io/pawtograder/mirror/forgejo/forgejo:15.0.9-rootless
@@ -148,16 +149,54 @@ services:
       CODER_GITHUB_AUTH_ID: github
       GITHUB_URL: "http://localhost:${FORGEJO_PORT:-3100}"
       FORGEJO_URL: "http://127.0.0.1:${FORGEJO_PORT:-3100}"
+      # Plain HTTP is accepted only for an address named as internal.
+      FORGEJO_INTERNAL_URL: "http://127.0.0.1:${FORGEJO_PORT:-3100}"
       FORGEJO_ADMIN_USERNAME: "${FORGEJO_ADMIN_USER:-}"
       FORGEJO_ADMIN_PASSWORD: "${FORGEJO_ADMIN_PASSWORD:-}"
       FORGEJO_AUTH_SOURCE_ID: "${SOURCE_ID:-}"
       FORGEJO_WEBHOOK_SECRET: "${FORGEJO_WEBHOOK_SECRET:-}"
+      # As in the chart: the worker's account name, never its token.
+      FORGEJO_WORKER_USERNAME: "${FORGEJO_WORKER_USERNAME:-}"
+      EDGE_FUNCTION_SECRET: "${EDGE_FUNCTION_SECRET:-}"
       # As in deploy.yml's e2e job: the GitHub Actions side of a submission is the suite's e2e token, and
       # E2E_MOCK_GITHUB keeps autograder-create-submission from cloning from GitHub. GitHubWrapper builds an
       # App at import, so it gets a throwaway key.
       E2E_ENABLE: "true"
       E2E_MOCK_GITHUB: "true"
       END_TO_END_SECRET: "${END_TO_END_SECRET:-not-a-secret}"
+      GITHUB_APP_ID: "1"
+      GITHUB_PRIVATE_KEY_STRING: "${E2E_GITHUB_PRIVATE_KEY_STRING:-}"
+      GITHUB_OAUTH_CLIENT_ID: not-a-real-oauth-client-id
+      GITHUB_OAUTH_CLIENT_SECRET: not-a-real-oauth-client-secret
+
+  # The git worker in its production image, confined as the chart confines it, with its own Forgejo account.
+  git-worker:
+    image: pawtograder-git-worker:local
+    build:
+      context: ../../..
+      dockerfile: charts/pawtograder/images/handout-sync-worker/Dockerfile
+      network: host
+    network_mode: service:loopback
+    depends_on: [loopback]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /work:uid=10001,gid=10001,mode=0700
+      - /tmp:mode=1777
+    command:
+      - "--allow-net=127.0.0.1:${SB_API_PORT:-56321},127.0.0.1:${FORGEJO_PORT:-3100},api.github.com:443,0.0.0.0:${GIT_WORKER_PORT:-3190}"
+      - /app/functions/handout-sync-worker/main.ts
+    environment:
+      HANDOUT_SYNC_METRICS_PORT: "${GIT_WORKER_PORT:-3190}"
+      HANDOUT_SYNC_CONCURRENCY: "1"
+      SUPABASE_URL: "http://127.0.0.1:${SB_API_PORT:-56321}"
+      SUPABASE_SERVICE_ROLE_KEY: "${SUPABASE_SERVICE_ROLE_KEY:-}"
+      FORGEJO_URL: "http://127.0.0.1:${FORGEJO_PORT:-3100}"
+      # Plain HTTP is accepted only for an address named as internal.
+      FORGEJO_INTERNAL_URL: "http://127.0.0.1:${FORGEJO_PORT:-3100}"
+      FORGEJO_WORKER_USERNAME: "${FORGEJO_WORKER_USERNAME:-}"
+      FORGEJO_WORKER_TOKEN: "${FORGEJO_WORKER_TOKEN:-}"
       GITHUB_APP_ID: "1"
       GITHUB_PRIVATE_KEY_STRING: "${E2E_GITHUB_PRIVATE_KEY_STRING:-}"
       GITHUB_OAUTH_CLIENT_ID: not-a-real-oauth-client-id

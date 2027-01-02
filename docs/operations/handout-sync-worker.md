@@ -8,14 +8,17 @@ Operational guide for deploying, validating, rolling out, monitoring, and rollin
 queue_repository_syncs() ──pgmq.send──▶ handout_sync     ──▶ handout-sync-worker (k8s Deployment)
                                         handout_sync_dlq      deno + git >= 2.45, NOT edge-runtime
                                                               imports processEnvelope()
+
+repository_seed_jobs    ──pgmq.send──▶ repository_seed  ──▶ the same Deployment, same job slots
+                                        repository_seed_dlq   GitHub and Forgejo
 ```
 
 - **Queues:** `handout_sync` and `handout_sync_dlq` (created in `20261222130000_handout_sync_queue_and_routing.sql`, exposed to Prometheus gauges in `20261222130100_handout_sync_queue_metrics.sql`).
 - **Engine switch:** One deployment-wide `public.system_settings` row with `key = 'handout_sync_engine'`, value `{"engine": "rest" | "git", "shadow": boolean}` (default `{"engine": "rest", "shadow": false}`). `queue_repository_syncs()` reads it at enqueue time, so flipping it needs no deploy.
 - **Queue decides the engine:** Messages on `async_calls` run the legacy REST path in `github-async-worker`; messages on `handout_sync` run `syncRepositoryToHandoutGit` in `handout-sync-worker` (3–5 GitHub REST calls + local bare-repo git operations on `/work`).
-- **Forgejo repositories:** Skipped before engine selection (`skipped_forgejo_count`); the git worker speaks GitHub only.
+- **Forgejo repositories:** Handout syncs skip them before engine selection (`skipped_forgejo_count`). Repository seeds run on both GitHub and Forgejo; see [Repository seeding](#repository-seeding).
 - **Per-job runtime defaults (Helm chart `handoutSyncWorker`):**
-  - 2 replicas × 2 concurrent jobs (`HANDOUT_SYNC_CONCURRENCY=2`), 512 MiB request / 1 GiB limit, `/work` `emptyDir` `sizeLimit: 20Gi` (LRU template cache eviction at `workEvictPercent: 60`), `maxRepoKib: 2097152` (2 GiB).
+  - 2 replicas × 2 concurrent jobs (`HANDOUT_SYNC_CONCURRENCY=2`), 512 MiB request / 1 GiB limit, `/work` `emptyDir` `sizeLimit: 32Gi` (LRU template cache eviction at `workEvictPercent: 60`), `maxRepoKib: 2097152` (2 GiB). See [Disk sizing](#disk-sizing).
   - Visibility timeout `120s`, claim-checked heartbeat (`pgmq_public.set_vt_if_claimed`) every `45s`, hard job deadline `900s` (15 min), read cap `maxReadCount: 5` (then moves to `handout_sync_dlq`).
   - Graceful shutdown waits up to `shutdownGraceSeconds: 240` (`terminationGracePeriodSeconds: 300`), aborting remaining git children without archiving so messages redeliver after one VT and converge.
   - Non-root, read-only rootfs (`/work` and `/tmp` only), `automountServiceAccountToken: false`, restricted egress (`NetworkPolicy` with `clusterCIDRs` or `CiliumNetworkPolicy` with `toFQDNs`).
@@ -24,19 +27,132 @@ queue_repository_syncs() ──pgmq.send──▶ handout_sync     ──▶ han
 
 Before enabling `handoutSyncWorker.enabled: true` in a cluster:
 
-1. **Image availability & CI gating:** Confirm the `handout-sync-worker` image tag exists in the target registry. `release-images.yml` pushes to GHCR; production overlays using Harbor must mirror the image and set `handoutSyncWorker.image.repository`. On staging, `deploy-staging` in `.github/workflows/release-images.yml` automatically gates on `build-handout-sync-worker` whenever `values-staging.yaml` enables `handoutSyncWorker` (while remaining non-blocking while disabled).
+1. **Image availability & CI gating:** Confirm the `handout-sync-worker` image tag exists in the target registry. `release-images.yml` pushes to GHCR; production overlays using Harbor must mirror the image and set `handoutSyncWorker.image.repository`. On staging, `deploy-staging` in `.github/workflows/release-images.yml` automatically gates on `build-handout-sync-worker` whenever `values-staging.yaml` enables `handoutSyncWorker` (while remaining non-blocking while disabled). `publish-chart` does the same for every shipped values file, and `preview.yml` builds the image when `values-preview.yaml` enables the worker.
 2. **Egress policy:** Set real cluster pod/service CIDRs in `handoutSyncWorker.networkPolicy.clusterCIDRs`, or enable `handoutSyncWorker.networkPolicy.cilium.enabled: true` (add any extra public HTTPS hosts such as Sentry/Upstash to `cilium.extraFQDNs`).
 3. **Secrets & Sentry `--allow-net`:** Confirm `handoutSyncWorker.secretSources.github` and `secretSources.sentry` point to the Secrets holding GitHub App credentials and Sentry DSN if they live outside `pawtograder-edge-functions`. Whenever `SENTRY_DSN` is supplied, also set `handoutSyncWorker.allowNet.sentry` (`host:443`, plus `networkPolicy.cilium.extraFQDNs` if Cilium FQDN policy is enabled) so Deno's `--allow-net` permits Sentry uploads.
 4. **GitHub App permissions:** Verify via `GET /app/installations` that every student-repo installation has approved `contents: write`, `pull_requests: write`, and `workflows: write`, and every template-repo installation has approved at least `contents: read`.
 5. **Post-deploy smoke checks:**
    - Run `NOTIFY pgrst;` after migrations apply.
-   - Verify `/healthz` returns 200 and Prometheus scrapes `:9464/metrics`.
+   - Verify `/healthz` and [`/readyz`](#provider-readiness) return 200 and Prometheus scrapes `:9464/metrics`.
    - Confirm no Kubernetes service account token is mounted:
      ```bash
      kubectl exec deploy/pawtograder-handout-sync-worker -- \
        deno eval 'Deno.statSync("/var/run/secrets/kubernetes.io")'
      # Must fail with NotFound
      ```
+
+## Repository seeding
+
+When an instructor splits or merges groups, a repository seed copies a source repository's work into the new group's repository. Its messages have their own queue, `repository_seed`, and dead-letter queue, `repository_seed_dlq` (`20261231140000_repository_seeding_and_git_leases.sql`).
+
+**Isolation from handout sync.** `handout_sync_engine` doesn't affect seeds, and nothing in this guide's handout-sync rollback reads or writes `repository_seed`: the replay block archives only `handout_sync` messages, and its last check excludes everything else. Keep it that way. A seed message moved to `async_calls` or archived by hand leaves its `repository_seed_jobs` row unfinished. The two queues do share the Deployment, so scaling the worker to `0` for a handout-sync cutover or rollback also pauses seeds. They wait in the queue and resume when it scales back up.
+
+### Readiness gate
+
+Seeding is off until `public.system_settings` has `group_repo_transitions_enabled` set to the JSON boolean `true`. The migration inserts `false`, and any other value counts as off. Turn it on only when all of these hold:
+
+1. The worker is running with at least one replica, and [`/readyz`](#provider-readiness) returns 200.
+2. The metrics function exports the four `pawtograder_repository_seed_*` gauges [below](#seed-queue-metrics).
+3. On a deployment with Forgejo, the worker account is set up as described next, and it can list the members of each class's staff team.
+
+```sql
+UPDATE public.system_settings SET value = 'true'::jsonb, updated_at = now()
+WHERE key = 'group_repo_transitions_enabled';
+```
+
+### Provider readiness
+
+`/healthz` says that the poll loop turns. `/readyz`, on the same port, also says whether both queues can be read and whether GitHub and Forgejo accept the worker's credentials:
+
+```json
+{ "ok": true, "queue_active": true, "providers": { "github": "ready", "forgejo": "off" } }
+```
+
+It returns 200 when `ok` is true and 503 otherwise. `ok` needs `queue_active`, GitHub `ready`, and Forgejo `ready` or `off`.
+
+| State          | Meaning                                                                                                            |
+| -------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `ready`        | The host accepted the credentials: `GET /app` as the GitHub App, `GET /user` as the worker's Forgejo account       |
+| `off`          | `FORGEJO_URL` is not set                                                                                           |
+| `unconfigured` | The worker has no credentials for the host                                                                         |
+| `error`        | The host refused them or didn't answer within 10 seconds. The log has `provider check failed` with the HTTP status |
+
+An answer is kept for a minute, or for 10 seconds while a host is not ready. `ready` doesn't prove access to a particular organization or repository. Don't use `/readyz` as a Kubernetes probe, because a restart repairs neither a credential nor an outage of the host.
+
+To stop new seeds, set it back to `'false'::jsonb`. Messages already queued still run; scale the worker to `0` to stop those too. `maintenance.sh down` records the value and turns it off, and `up` restores it ([planned-maintenance.md](./planned-maintenance.md)).
+
+### Forgejo account
+
+With `forgejo.enabled`, the chart sets these on the worker:
+
+| Variable                                                                       | Source                                                                        | Purpose                                                                                                |
+| ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `FORGEJO_URL`                                                                  | `forgejo` values                                                              | The instance's public URL, as stored in `git_accounts.instance_url`. The worker doesn't connect to it. |
+| `FORGEJO_INTERNAL_URL`                                                         | the release's Forgejo Service, such as `http://pawtograder-forgejo-http:3000` | Where API requests and git remotes go. `--allow-net` and the egress policy allow this address only.    |
+| `FORGEJO_WORKER_USERNAME`                                                      | `handoutSyncWorker.secretSources.forgejo`                                     | The account git runs as. The edge functions get it too, so they can ignore the worker's own pushes.    |
+| `FORGEJO_WORKER_TOKEN`                                                         | the same Secret                                                               | That account's access token. Only the worker gets it, if the Secret isn't one the edge functions load. |
+| `FORGEJO_WORKER_USE_ADMIN`, `FORGEJO_ADMIN_USERNAME`, `FORGEJO_ADMIN_PASSWORD` | `handoutSyncWorker.forgejo.useAdmin: true` and the Forgejo admin Secret       | Fallback when the account isn't set up. The password needs at least 12 characters.                     |
+
+Set up the account once per Forgejo:
+
+1. Create an ordinary account, not a site admin, and a token with the `write:repository`, `read:organization` and `read:user` scopes:
+   ```bash
+   kubectl exec deploy/pawtograder-forgejo -c forgejo -- forgejo admin user create \
+     --username pawtograder-git-worker --random-password \
+     --email git-worker@example.edu --must-change-password=false
+   kubectl exec deploy/pawtograder-forgejo -c forgejo -- forgejo admin user generate-access-token \
+     --username pawtograder-git-worker --token-name git-worker --scopes write:repository,read:organization,read:user --raw
+   ```
+2. Store both in a Secret of their own, with the keys `FORGEJO_WORKER_USERNAME` and `FORGEJO_WORKER_TOKEN`, and name it in `handoutSyncWorker.secretSources.forgejo`. Left empty, that value means the edge functions' Secret, whose every key the edge functions load. The chart doesn't create this Secret.
+3. Restart the worker and the edge functions, then wait for a `forgejo-reconciler` pass (hourly). It creates a `pawtograder-git-worker` team in each class's org and puts the account in it. The team can write code and pull requests in every repository of the org and can't create repositories. Until the account is in the team, Forgejo answers 404 for the org's private repositories.
+
+4. Let the account list the members of each class's staff team, as described next. Without this, every Forgejo seed is refused.
+
+#### Access to team memberships
+
+Before each push of a student's work, the worker lists everybody who can read the target repository, including the members of each team that has access to it. It compares their account ids with `git_accounts.remote_user_id`. A team's name doesn't show who is in it, so the worker never trusts a team it can't read. When Forgejo answers anything but a success for a team's members (401, 403, 404 or a server error), nothing is pushed, and the job's error names the team:
+
+```text
+The members of the Forgejo team <team> could not be verified, so nothing is pushed (…)
+```
+
+Every approved student needs a `git_accounts` row with a login and an account id, or nothing is pushed. The worker looks up an approved student who isn't a collaborator yet with `GET /users/<login>`, which needs the `read:user` scope. A token made without that scope has to be replaced. Forgejo answers 404 for a student whose profile is private, and the seed then waits until that student is a collaborator.
+
+The job is tried again, up to 5 times, and is then dead-lettered.
+
+Forgejo lists a team's members only to that team's members, the org's owners and site admins, and a token needs the `read:organization` scope for it. The `pawtograder-git-worker` team doesn't give the account access to the staff team's members. Choose one of these:
+
+- Add the account to the `Owners` team of each class's org. It can then administer every repository and team in those orgs.
+- Set `useAdmin`, which covers the whole instance.
+
+Don't add the account to a staff team by hand: the next `forgejo-reconciler` pass removes everybody who isn't on the class's staff.
+
+To check the setup, use the worker's token to list the staff team's members. Both requests must return 200:
+
+```bash
+curl -fsS -H "Authorization: token $FORGEJO_WORKER_TOKEN" "$FORGEJO_URL/api/v1/repos/<org>/<repo>/teams"
+curl -fsS -H "Authorization: token $FORGEJO_WORKER_TOKEN" "$FORGEJO_URL/api/v1/teams/<staff team id>/members"
+```
+
+#### Checks at startup
+
+The worker checks these settings when it starts:
+
+- If neither key is set and `useAdmin` is off, it logs a warning and starts. GitHub work is unaffected, and each Forgejo seed fails with an error naming the variables.
+- If only one of the two keys is set, or `useAdmin` is on with an admin password shorter than 12 characters, it exits. No GitHub work runs until the settings are fixed.
+- If `FORGEJO_URL` is not HTTPS and `FORGEJO_INTERNAL_URL` is unset, it also exits, because the credentials would cross the network unencrypted. The chart sets `FORGEJO_INTERNAL_URL` for its own Forgejo. For any other Forgejo, use an HTTPS address.
+
+`useAdmin` gives the worker a password that can change every repository and user on the instance, so use it only where that is acceptable.
+
+### Disk sizing
+
+A seed can hold its source and its target with full history, plus handout objects and pack scratch: 3 × `maxRepoKib` per job. The chart refuses to render unless
+
+```text
+concurrency × 3 × maxRepoKib <= workSizeLimit × (100 − workEvictPercent) %
+```
+
+The defaults need 2 × 3 × 2 GiB = 12 GiB, and 40% of `32Gi` is 12.8 GiB. At the same `maxRepoKib` and `workEvictPercent`, 4 jobs need `60Gi` and 8 need `120Gi`. The pod requests `/work` plus `/tmp` as `ephemeral-storage`, so each node needs that much free for every replica on it.
 
 ## Rollout Procedure
 
@@ -177,9 +293,48 @@ Metrics are exposed by the worker at `:9464/metrics` and queue gauges by the `me
 | `PawtograderHandoutSyncDLQGrowing`   | warning  | `delta(pawtograder_queue_depth{queue="handout_sync_dlq"}[1h:5m]) > 3` for 5m                                     | Inspect `SELECT msg_id, read_ct, enqueued_at, message FROM pgmq.q_handout_sync_dlq ORDER BY msg_id DESC LIMIT 20;` — each row records the last error.                                                       |
 | `PawtograderHandoutSyncWorkDiskHigh` | warning  | `pawtograder_handout_sync_work_bytes / pawtograder_handout_sync_work_limit_bytes > 0.85` for 10m                 | LRU cache eviction triggers at 60%, so sustained >85% means active job scratch is oversized (a repo slipped past `maxRepoKib`). Identify the pod/repo from logs; at 100% kubelet evicts and jobs redeliver. |
 
+### Seed queue metrics
+
+The `metrics` edge function exports four gauges for seeds. The same numbers appear in `pawtograder_queue_depth` and `pawtograder_queue_oldest_message_seconds` under `queue="repository_seed"` and `queue="repository_seed_dlq"`. Sizes count visible messages only, so a running or delayed seed isn't included.
+
+| Metric                                           | Meaning                                            |
+| ------------------------------------------------ | -------------------------------------------------- |
+| `pawtograder_repository_seed_queue_size`         | Messages waiting in `repository_seed`              |
+| `pawtograder_repository_seed_oldest_seconds`     | Age of the oldest message in `repository_seed`     |
+| `pawtograder_repository_seed_dlq_queue_size`     | Messages in `repository_seed_dlq`                  |
+| `pawtograder_repository_seed_dlq_oldest_seconds` | Age of the oldest message in `repository_seed_dlq` |
+
+The chart's `PawtograderQueueOldestMessageAging` (critical, 20 minutes by default) already covers `repository_seed`. It excludes dead-letter queues, so add a rule for those. Suggested rules, which the chart doesn't ship:
+
+```yaml
+- alert: PawtograderRepositorySeedDLQ
+  expr: max by (namespace) (pawtograder_repository_seed_dlq_queue_size) > 0
+  for: 5m
+  labels: { severity: warning }
+  annotations:
+    summary: A repository seed failed for good. Read its error in repository_seed_jobs.
+- alert: PawtograderRepositorySeedAging
+  expr: max by (namespace) (pawtograder_repository_seed_oldest_seconds) > 600
+  for: 5m
+  labels: { severity: warning }
+  annotations:
+    summary: Seeds have waited over 10 minutes. Check the worker's replicas and /healthz.
+```
+
+To see why a seed failed:
+
+```sql
+SELECT id, git_provider, status, attempts, error, updated_at
+FROM public.repository_seed_jobs WHERE status = 'failed' ORDER BY updated_at DESC LIMIT 20;
+```
+
 ### Error classification quick reference
 
 - **Org-level retry (pauses org circuit via `requeueWithDelay`):** `network`, `auth_failed` (GitHub 401/403 — check installation permissions/revocation), `remote_repo_not_found`.
-- **Per-job redelivery (does not pause org; bounded by `maxReadCount: 5` → DLQ):** `deadline_exceeded`, `disk_full` (evicts template cache), `lease_rejected`, `reset_check_mismatch`, `branch_moved_before_pr`, `output_cap_exceeded`, `output_incomplete`, `spawn_failed`, `git_failed`, `timeout`.
-- **Terminal (`TerminalSyncError` → recorded on repo without pausing org):** `handout_revision_missing`, `handout_base_missing`, `file_too_large` (`GH001`), `student_repo_has_no_main`, `non_utf8_path`, `repo_too_large`, `template_is_solution_repo`, `invalid_sync_input`.
+- **Per-job redelivery (does not pause org; bounded by `maxReadCount: 5` → DLQ):** `deadline_exceeded`, `disk_full` (evicts template cache), `lease_rejected`, `reset_check_mismatch`, `branch_moved_before_pr`, `output_cap_exceeded`, `output_incomplete`, `spawn_failed`, `git_failed`, `timeout`. The REST sync on the `async_calls` queues also reports `lease_rejected` (the sync branch could not be reset with a compare-and-swap, so it was left alone) and `branch_moved_before_pr`; those queues allow 10 reads.
+- **Terminal (`TerminalSyncError` → recorded on repo without pausing org):** `handout_revision_missing`, `handout_base_missing`, `file_too_large` (`GH001`), `student_repo_has_no_main` (the student repo's default branch, whatever its name, is unknown or missing), `non_utf8_path`, `repo_too_large`, `template_is_solution_repo`, `invalid_sync_input`.
 - **Liveness fencing:** If a job does not settle after its 15m deadline, the worker fences its DB client, stops its heartbeat, and holds the concurrency slot until it exits. If all slots on a pod become fenced, `/healthz` fails so Kubernetes replaces the pod.
+
+## Running the worker locally
+
+`npm run worker:git` runs `handout-sync-worker/main.ts` under Deno against the Supabase in `.env.local`, with `/work` in a temporary directory. It takes whatever is queued there, including rows a test left behind. It needs Deno and git 2.43 or later. Without them, `npm run worker:git -- --start` builds and runs the production image instead, and `-- --stop` removes it. The `e2e-shard` job in `deploy.yml` uses `--start`, and the Forgejo/Coder lane runs the same image as its `git-worker` service.

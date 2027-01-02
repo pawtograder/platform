@@ -184,7 +184,7 @@ export default function AssignReviewModal({
 
   // Create a TableController for populated submissions using AssignmentController pattern
   const populatedSubmissionsSelect =
-    "*, profiles!profile_id(id, name), assignment_groups(id, name, assignment_groups_members(profiles!profile_id(id, name)))";
+    "*, profiles!profile_id(id, name), assignment_groups(id, name, archived_at, assignment_groups_members(profiles!profile_id(id, name)))";
   const [submissionsTableController, setSubmissionsTableController] = useState<TableController<
     "submissions",
     typeof populatedSubmissionsSelect,
@@ -386,10 +386,13 @@ export default function AssignReviewModal({
       return Array.from(partsToCheck).every((pid) => covered.has(pid));
     };
 
-    // An existing assignment keeps its submission listed even if it is not ready.
+    // An existing assignment keeps its submission listed even if it is not ready, or its group is
+    // archived.
     const editingSubmissionId = isEditing ? initialData?.submission_id : undefined;
     const readySubmissions = submissionsDataArray.filter(
-      (sub) => sub.id === editingSubmissionId || !isSubmissionKnownUnready(sub, readiness)
+      (sub) =>
+        sub.id === editingSubmissionId ||
+        (sub.assignment_groups?.archived_at == null && !isSubmissionKnownUnready(sub, readiness))
     );
 
     const baseOptions =

@@ -23,6 +23,7 @@ import {
 } from "./useSubmission";
 import { useIsOrphanedRegradeRequest, useRegradeRequestRubricCheckId } from "@/hooks/useOrphanedRegradeRequest";
 import { useNavigationProgress } from "@/components/ui/navigation-progress";
+import { SubmissionGroupArchivedProvider, useIsSubmissionGroupArchived } from "@/hooks/useArchivedAssignmentGroups";
 import { useCapabilityOnceLoaded, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
 import { useAssignmentGroupWithMembersLoadState } from "@/hooks/useCourseController";
 import {
@@ -55,7 +56,10 @@ export type SubmissionReviewContextType = {
   selfReviewRubricId: number | null;
   /** Rubric IDs of the current viewer's review assignments on this submission. */
   myAssignedRubricIds: ReadonlySet<number>;
-  /** Submission review IDs currently locked by the staff self-review edit guard (#1029). */
+  /**
+   * Submission review IDs currently locked by the staff self-review edit guard (#1029), or every
+   * review of an archived group's submission (#1278).
+   */
   lockedStaffSelfReviewIds: ReadonlySet<number>;
 };
 
@@ -465,7 +469,16 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
   const rubrics = useRubrics();
   const selfReviewRubricId = assignmentController.assignment.self_review_rubric_id ?? null;
 
+  const { group: submissionGroup } = useAssignmentGroupWithMembersLoadState({
+    assignment_group_id: submission.assignment_group_id
+  });
+  const isGroupArchived = submissionGroup?.archived_at != null;
+
   const lockedStaffSelfReviewIds = useMemo<ReadonlySet<number>>(() => {
+    // The database refuses every change to an archived group's reviews, whoever makes it (#1278).
+    if (isGroupArchived) {
+      return new Set((submissionReviews ?? []).map((sr) => sr.id));
+    }
     if (!isGraderOrInstructor || staffSelfReviewEditUnlocked) {
       return EMPTY_LOCKED_REVIEW_IDS;
     }
@@ -480,6 +493,7 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
     }
     return locked.size === 0 ? EMPTY_LOCKED_REVIEW_IDS : locked;
   }, [
+    isGroupArchived,
     isGraderOrInstructor,
     staffSelfReviewEditUnlocked,
     rubrics,
@@ -517,22 +531,24 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
   );
 
   return (
-    <SubmissionReviewContext.Provider value={value}>
-      {hashRegradeRequestId !== null && activeReviewAssignmentForGuard && submission?.id != null && (
-        <RegradeHashReviewScopeGuard
-          key={`${hashRegradeRequestId}:${activeReviewAssignmentForGuard.id}`}
-          regradeRequestId={hashRegradeRequestId}
-          submissionId={submission.id}
-          activeReviewAssignment={activeReviewAssignmentForGuard}
-          myAssignedReviews={myAssignedReviews}
-          isReady={assignmentController.isReady}
-          pathname={pathname}
-          searchParams={searchParams}
-          wideningRef={wideningForRegradeHashRef}
-        />
-      )}
-      {children}
-    </SubmissionReviewContext.Provider>
+    <SubmissionGroupArchivedProvider value={isGroupArchived}>
+      <SubmissionReviewContext.Provider value={value}>
+        {hashRegradeRequestId !== null && activeReviewAssignmentForGuard && submission?.id != null && (
+          <RegradeHashReviewScopeGuard
+            key={`${hashRegradeRequestId}:${activeReviewAssignmentForGuard.id}`}
+            regradeRequestId={hashRegradeRequestId}
+            submissionId={submission.id}
+            activeReviewAssignment={activeReviewAssignmentForGuard}
+            myAssignedReviews={myAssignedReviews}
+            isReady={assignmentController.isReady}
+            pathname={pathname}
+            searchParams={searchParams}
+            wideningRef={wideningForRegradeHashRef}
+          />
+        )}
+        {children}
+      </SubmissionReviewContext.Provider>
+    </SubmissionGroupArchivedProvider>
   );
 }
 
@@ -840,6 +856,9 @@ export function useSetIgnoreAssignedReview() {
  * the sidebar. Self-reviews are normally filled out by students, so editing is locked by default
  * for staff until they explicitly confirm a warning dialog — while still allowing instructors or
  * TAs to input values on a student's behalf when needed.
+ *
+ * An archived group's submission is locked for everyone, on every rubric, and can't be unlocked
+ * (#1278). `isStaffOnSelfReview` is false there, so the unlock banner doesn't appear.
  */
 export function useStaffSelfReviewEditLock(rubricId?: number | null) {
   const ctx = useContext(SubmissionReviewContext);
@@ -850,9 +869,12 @@ export function useStaffSelfReviewEditLock(rubricId?: number | null) {
     ctx && rubricId != null && (rubricId === ctx.selfReviewRubricId || rubric?.review_round === "self-review")
   );
   const isAssignedToThisRubric = Boolean(ctx && rubricId != null && ctx.myAssignedRubricIds.has(rubricId));
-  const isStaffOnSelfReview = Boolean(ctx && isGraderOrInstructor && isSelfReviewRubric && !isAssignedToThisRubric);
+  const isGroupArchived = useIsSubmissionGroupArchived();
+  const isStaffOnSelfReview = Boolean(
+    ctx && isGraderOrInstructor && isSelfReviewRubric && !isAssignedToThisRubric && !isGroupArchived
+  );
   const isUnlocked = isStaffOnSelfReview && Boolean(ctx?.staffSelfReviewEditUnlocked);
-  const isLocked = isStaffOnSelfReview && !isUnlocked;
+  const isLocked = isGroupArchived || (isStaffOnSelfReview && !isUnlocked);
 
   const unlock = useCallback(() => {
     ctx?.setStaffSelfReviewEditUnlocked(true);

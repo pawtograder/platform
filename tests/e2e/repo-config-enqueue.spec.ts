@@ -260,7 +260,9 @@ test.describe("repo_mode-aware enqueue (PR #781: T1–T4)", () => {
   });
 
   test("T3: group-change TRIGGER path is fork-aware for mode 2 (regression guard for S1)", async () => {
-    const klass = await createClass({ name: `RepoCfg trigger ${RUN}` });
+    // Keep the course slug short enough that `<course>-<assignment>-group-<slug>` stays within
+    // GitHub/Forgejo's 100-character repository name limit (createClass appends `-<id>` for uniqueness).
+    const klass = await createClass({ name: "RepoCfg trig" });
     const { user, githubUsername } = await makeStudentWithGithub(klass.id, "grp");
 
     // Released mode-2 GROUP assignment: editing membership fires

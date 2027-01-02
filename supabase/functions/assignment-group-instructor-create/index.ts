@@ -65,12 +65,13 @@ async function instructorCreateAutograderGroup(
     { auth: REQUEST_SCOPED_AUTH_OPTIONS }
   );
 
-  //Validate that the group has a unique name for this assignment
+  //Validate that no active group for this assignment has the name. An archived group's name can be used again.
   const { data: existingAssignmentGroupWithSameName } = await adminSupabase
     .from("assignment_groups")
     .select("*")
     .eq("assignment_id", assignment_id)
-    .eq("name", trimmedName);
+    .eq("name", trimmedName)
+    .is("archived_at", null);
   if (existingAssignmentGroupWithSameName && existingAssignmentGroupWithSameName.length > 0) {
     throw new IllegalArgumentError("A group with this name already exists for this assignment");
   }
@@ -93,7 +94,8 @@ async function instructorCreateAutograderGroup(
     const { data: assignmentGroups, error: assignmentGroupsError } = await adminSupabase
       .from("assignment_groups")
       .select("id, name")
-      .eq("assignment_id", assignment_id);
+      .eq("assignment_id", assignment_id)
+      .is("archived_at", null);
     if (assignmentGroupsError) {
       console.error(assignmentGroupsError);
       Sentry.captureException(assignmentGroupsError, scope);
@@ -120,7 +122,7 @@ async function instructorCreateAutograderGroup(
       assignment_id: assignment_id,
       class_id: course_id
     })
-    .select("id")
+    .select("id, repo_slug")
     .single();
   if (newGroupError) {
     console.error(newGroupError);
@@ -142,9 +144,8 @@ async function instructorCreateAutograderGroup(
     scope.setTag("repo_creation_skipped", repoStrategy.reason);
     console.log(`No repository queued for group ${newGroup.id}: ${repoStrategy.reason}`);
   } else {
-    //Sanitize the group-name component the same way every other repo-name derivation does, or this group's repository
-    //is named differently here than in github-user-sync and assignment-create-all-repos
-    const repoName = `${profile.classes!.slug}-${assignment.slug}-group-${sanitizeRepoNameComponent(trimmedName)}`;
+    //The database chose the slug. It can differ from the sanitized name when an archived group's repository has that name.
+    const repoName = `${profile.classes!.slug}-${assignment.slug}-group-${newGroup.repo_slug}`;
     // Enqueue the repo creation (this will create the repository record and enqueue the GitHub operations)
     const { error: enqueueError } = await adminSupabase.rpc("enqueue_github_create_repo", {
       p_class_id: assignment.class_id!,

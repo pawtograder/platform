@@ -39,12 +39,23 @@ import {
 } from "../_shared/orgLeaseRun.ts";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
 import { syncRepositoryToHandout, TerminalSyncError } from "../_shared/GitHubSyncHelpers.ts";
+import { type RecordedSyncPullRequest, syncPullRequestOutcome, syncStart } from "../_shared/syncPullRequestMerge.ts";
 import { HANDOUT_SYNC_QUEUE, handoutSyncEngineFor, syncRepositoryToHandoutGit } from "../_shared/gitSync/syncEntry.ts";
 import { shouldSkipRealGithubForE2eFixture } from "../_shared/e2eGithubGuard.ts";
 import { shouldSendOrgInvitation, siblingInviteTeamSlugs } from "../_shared/orgInviteWindow.ts";
 import { serveWithSentryFlush, waitUntilWithSentryFlush } from "../_shared/SentryInit.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
 import { notReadyRequeuePatch, planRepoNotReadyWait } from "../_shared/repoNotReadyPlan.ts";
+import { runQueuedRepoCreation } from "../_shared/queuedRepoCreation.ts";
+import { findGitHubRepositoryByName, syncQueuedRepoPermissions } from "../_shared/repoPermissionUsernames.ts";
+import {
+  holdRepositoryLease,
+  type LeaseGuard,
+  leaseRetryDelaySeconds,
+  RepositoryLeaseBusyError,
+  RepositoryLeaseLostError,
+  withRepositoryLease
+} from "../_shared/repositoryGitLease.ts";
 import {
   type AssignmentRepoKind,
   AssignmentRepoClaimLostError,
@@ -96,26 +107,6 @@ function assignmentRepoSetupTarget(
     kind: envelope.method === "setup_handout_repo" ? "handout" : "solution",
     generation: typeof args.generation === "number" ? args.generation : undefined
   };
-}
-
-/**
- * Resolves the handout SHA to stamp onto a freshly-created student/group repo, scoped to the repo's
- * own assignment. We intentionally look this up by assignment id (not `template_repo`), because
- * multiple assignments can legitimately share a handout repo (copied assignments, multi-section
- * courses) and a reverse lookup by repo would be ambiguous.
- */
-async function getAssignmentTemplateSha(
-  adminSupabase: SupabaseClient<Database>,
-  assignmentId: number | null | undefined
-): Promise<string | null> {
-  if (assignmentId == null) return null;
-  const { data, error } = await adminSupabase
-    .from("assignments")
-    .select("latest_template_sha")
-    .eq("id", assignmentId)
-    .maybeSingle();
-  if (error) throw error;
-  return data?.latest_template_sha ?? null;
 }
 
 /**
@@ -483,6 +474,9 @@ async function retireReplacedMessage(
   Sentry.captureMessage("github-async-worker: replaced message could not be retired; job is forked", s);
   return false;
 }
+
+/** How often a job that lost its repository's lease runs again before it is dead-lettered. */
+const MAX_LEASE_LOST_RETRIES = 5;
 
 /** The copy a requeue sends: the envelope, patched, with `retry_count` bumped unless told not to. */
 function replacementEnvelope(envelope: GitHubAsyncEnvelope, opts: RequeueOptions): GitHubAsyncEnvelope {
@@ -1309,6 +1303,16 @@ export async function processEnvelope(
     return false;
   }
 
+  // Seeds run only in the handout-sync worker, from `repository_seed`: this worker has no git and none of that
+  // queue's claim checks. One that arrives here was sent to the wrong queue, so keep it where staff look. This comes
+  // before the circuit breaker, whose organization a seed has only on GitHub (see seedEntry.ts).
+  if (envelope.method === "seed_repo_from_source") {
+    const error = new Error(`seed_repo_from_source must be sent to repository_seed, not ${queueName}`);
+    Sentry.captureException(error, scope);
+    await deadLetterAndArchive(adminSupabase, envelope, meta, error, scope, queueName);
+    return false;
+  }
+
   // The handout-sync worker's read cap (spec §3.1: `read_ct > HANDOUT_SYNC_MAX_READ_COUNT`). Its
   // own branch, so the edge path below stays exactly as it was: on this queue the cap is also the
   // normal end of a sync that keeps failing locally (redeliver_kind), and its row write is guarded
@@ -1539,6 +1543,8 @@ export async function processEnvelope(
   // before claimAssignmentRepoSetup) never release another live runner's claim, and so terminal
   // failures record failures + error + failed state + claim release in one fenced update.
   let setupClaimToken: string | null = null;
+  // The `repositories` row a permission sync is for, so that the catch below parks that one.
+  let resolvedRepositoryId: number | undefined;
   try {
     switch (envelope.method) {
       case "sync_student_team": {
@@ -1884,132 +1890,45 @@ export async function processEnvelope(
         if (!effectiveSource?.trim()) {
           throw new NonRetryableRepoError(missingRepoSourceMessage(`${org}/${repoName}`));
         }
-        const headSha = await limiter.schedule(() =>
-          getGitProvider().createRepo(
-            org,
-            repoName,
-            effectiveSource,
-            {
-              is_template_repo: isTemplateRepo,
-              creation_method: creationMethod ?? "template",
-              branch_protection: branchProtection
-            },
-            scope
-          )
-        );
-        Sentry.addBreadcrumb({ message: `Repo created ${repoName} for org ${org}, head sha: ${headSha}` });
-        await getGitProvider().syncRepoPermissions(
-          org,
-          repoName,
-          courseSlug,
-          githubUsernames,
-          scope,
-          studentTeamPermission ? { studentTeamPermission } : undefined
-        );
-
-        // Update repository record using the repo_id if provided (preferred method)
-        try {
-          // Resolve the target repository row first, then read the handout SHA from THIS repo's own
-          // assignment. Looking the SHA up by `template_repo` is ambiguous whenever multiple assignments
-          // share a handout repo (copied assignments, multi-section courses), and the old
-          // `.maybeSingle()` there errored on >1 match — stranding the repo in an infinite requeue.
-          const repoUpdate = {
-            is_github_ready: true,
-            synced_repo_sha: headSha,
-            // Clear any prior failure now that the repo is populated and ready.
-            creation_error: null
-          };
-          if (envelope.repo_id) {
-            // Direct update using repo_id (more efficient and reliable)
-            const { data: repoRow, error: repoRowError } = await adminSupabase
-              .from("repositories")
-              .select("assignment_id")
-              .eq("id", envelope.repo_id)
-              .maybeSingle();
-            if (repoRowError) throw repoRowError;
-            const syncedHandoutSha = await getAssignmentTemplateSha(adminSupabase, repoRow?.assignment_id);
-            const { error: updateError } = await adminSupabase
-              .from("repositories")
-              .update({ ...repoUpdate, synced_handout_sha: syncedHandoutSha })
-              .eq("id", envelope.repo_id);
-            if (updateError) throw updateError;
-          } else if (envelope.class_id) {
-            // Fallback to old method for backward compatibility
-            const fullName = `${org}/${repoName}`;
-            const { data: repoRow, error: repoRowError } = await adminSupabase
-              .from("repositories")
-              .select("assignment_id")
-              .eq("class_id", envelope.class_id)
-              .eq("git_provider", "github")
-              .eq("repository", fullName)
-              .maybeSingle();
-            if (repoRowError) throw repoRowError;
-            const syncedHandoutSha = await getAssignmentTemplateSha(adminSupabase, repoRow?.assignment_id);
-            const { error: updateError } = await adminSupabase
-              .from("repositories")
-              .update({ ...repoUpdate, synced_handout_sha: syncedHandoutSha })
-              .eq("class_id", envelope.class_id)
-              .eq("git_provider", "github")
-              .eq("repository", fullName);
-            if (updateError) throw updateError;
+        const outcome = await runQueuedRepoCreation(
+          adminSupabase,
+          {
+            repositoryId: envelope.repo_id,
+            classId: envelope.class_id,
+            fullName: `${org}/${repoName}`,
+            githubUsernames,
+            isTemplateRepo,
+            source: { kind: "create", creationMethod: creationMethod ?? "template", sourceRepo: effectiveSource }
+          },
+          {
+            // Besides createRepo, only database reads run inside the slot, so the rule above holds.
+            schedule: (create) => limiter.schedule(create),
+            create: (source, handout) =>
+              getGitProvider().createRepoWithProvenance(
+                org,
+                repoName,
+                source.sourceRepo,
+                {
+                  is_template_repo: isTemplateRepo,
+                  creation_method: source.creationMethod,
+                  branch_protection: branchProtection,
+                  handout
+                },
+                scope
+              ),
+            syncPermissions: (usernames, lease, expectedAccountIds, options) =>
+              getGitProvider().syncRepoPermissions(org, repoName, courseSlug, usernames, scope, {
+                ...options,
+                ...(studentTeamPermission ? { studentTeamPermission } : {}),
+                lease,
+                expectedAccountIds
+              }),
+            archive: () => github.archiveRepoAndLock(org, repoName, scope),
+            cannotCreate: (reason) => new NonRetryableRepoError(reason)
           }
-        } catch (e) {
-          // The GitHub repo exists at this point, but we failed to mark it ready in the DB.
-          // Re-throw so the outer handler requeues: nothing else re-enqueues a repo whose row
-          // already exists (create_repos_for_student dedups on row existence, not is_github_ready),
-          // so swallowing here would strand the repo at is_github_ready=false forever. The retry is
-          // idempotent — createRepo handles the pre-existing repo and returns the head SHA.
-          scope.setContext("repo_ready_update_error", {
-            error_message: e instanceof Error ? e.message : String(e),
-            repo_id: envelope.repo_id,
-            class_id: envelope.class_id
-          });
-          throw e;
-        }
-
-        // Group repos are created with an empty collaborator list (members are added separately), so
-        // this enqueue is the guaranteed handoff from is_github_ready=true to member access.
-        // Individual repos already had their owner granted by the inline syncRepoPermissions above, so
-        // we must NOT resync them here: enqueue_sync_repo_permissions_for_repo re-derives the owner
-        // filtered on github_org_confirmed=true, which would REVOKE an owner who is in the org but not
-        // yet DB-confirmed from the repo we just granted them. So resolve the repo row's
-        // assignment_group_id and only resync group repos.
-        let resyncRepoId: number | null = envelope.repo_id ?? null;
-        let resyncGroupId: number | null = null;
-        if (resyncRepoId) {
-          const { data: repoRow, error: repoLookupError } = await adminSupabase
-            .from("repositories")
-            .select("assignment_group_id")
-            .eq("id", resyncRepoId)
-            .maybeSingle();
-          if (repoLookupError) throw repoLookupError;
-          resyncGroupId = repoRow?.assignment_group_id ?? null;
-        } else if (envelope.class_id) {
-          const { data: repoRow, error: repoLookupError } = await adminSupabase
-            .from("repositories")
-            .select("id, assignment_group_id")
-            .eq("class_id", envelope.class_id)
-            .eq("git_provider", "github")
-            .eq("repository", `${org}/${repoName}`)
-            .maybeSingle();
-          if (repoLookupError) throw repoLookupError;
-          resyncRepoId = repoRow?.id ?? null;
-          resyncGroupId = repoRow?.assignment_group_id ?? null;
-        }
-        // Only group repos need the post-create resync. A failure for a group repo must re-queue the
-        // whole job rather than silently strand members: createRepo and the is_github_ready update are
-        // both idempotent (see the catch above), so the retry is safe. We just marked this repo
-        // is_github_ready, so its row must exist; an unresolved id for a group repo means the handoff
-        // is broken, so fail loudly (retry/DLQ) rather than silently leaving members locked out.
-        if (resyncGroupId != null) {
-          if (!resyncRepoId) {
-            throw new Error(`Could not resolve repository id for ${org}/${repoName} to enqueue permission resync`);
-          }
-          const { error: resyncError } = await adminSupabase.rpc("enqueue_sync_repo_permissions_for_repo", {
-            p_repo_id: resyncRepoId
-          });
-          if (resyncError) throw resyncError;
-        }
+        );
+        scope.setTag("repo_creation_outcome", outcome);
+        Sentry.addBreadcrumb({ message: `Repo creation of ${repoName} for org ${org} finished: ${outcome}` });
 
         recordMetric(
           adminSupabase,
@@ -2194,22 +2113,49 @@ export async function processEnvelope(
         Sentry.addBreadcrumb({ message: `Syncing repo permissions for ${repoName} in org ${org}`, level: "info" });
         //Make sure that the repo is ready. If not, we will requeue.
         //Otherwise we might race against a createRepo, and end up overwriting to the wrong githubUsernames.
-        const { data: repository } = await adminSupabase
-          .from("repositories")
-          .select("is_github_ready, creation_error")
-          .eq("git_provider", "github")
-          .eq("repository", `${org}/${repoName}`)
-          .maybeSingle();
-        if (!repository?.is_github_ready) {
+        const repository = await findGitHubRepositoryByName(adminSupabase, {
+          org,
+          repoName,
+          classId: envelope.class_id
+        });
+        resolvedRepositoryId = repository?.id;
+        // The queued list may be from before the group changed or was archived, so this applies the current one.
+        const sync = (lease?: LeaseGuard) =>
+          syncQueuedRepoPermissions(
+            adminSupabase,
+            repository,
+            githubUsernames,
+            (usernames, lease, expectedAccountIds, options) =>
+              getGitProvider().syncRepoPermissions(org, repoName, courseSlug, usernames, scope, {
+                ...options,
+                lease,
+                expectedAccountIds
+              }),
+            (error) => error instanceof RepositoryMissingError,
+            lease
+          );
+        // Under the lease, so that it can't give access to somebody a running seed was not approved for. Without a
+        // row there is nothing to sync yet, and nothing to lease.
+        const synced = repository
+          ? await withRepositoryLease(adminSupabase, repository.id, "sync_repo_permissions", sync)
+          : await sync();
+        const isParked =
+          Boolean(repository?.creation_error) &&
+          !repository?.is_github_ready &&
+          repository?.assignment_groups?.archived_at == null;
+        if (!synced || isParked) {
           // "Not ready" covers two states that deserve opposite answers. With no creation_error the
           // repo is still on its way — requeue and let it land, which is what this gate was written
           // for. With one recorded, the row is parked: creation failed for good, or the repo turned
           // out to be missing (RepositoryMissingError, handled below). Requeueing that is pure
           // waste — nothing will change it, and the message just redelivers every visibility
-          // timeout until read_ct trips the poison-pill limit ~50 minutes later. Archive it and
-          // say why.
+          // timeout until read_ct trips the poison-pill limit ~50 minutes later. The sync above has
+          // taken access away from whoever isn't a member any more, if the repo is known to be ours, and
+          // that is all it can do for a parked repo: nobody was given access. Archive it and say why.
           if (repository?.creation_error) {
-            console.log(`repo is parked, dropping permission sync: ${org}/${repoName} — ${repository.creation_error}`);
+            console.log(
+              `repo is parked, permission sync gave nobody access: ${org}/${repoName} — ${repository.creation_error}`
+            );
             scope.setTag("permission_sync_skipped", "repo_parked");
             // Close out the api_gateway_calls row this envelope opened. enqueue_* inserts it with
             // status_code = 0, and archiving the message ends its life — so without this the row
@@ -2337,7 +2283,6 @@ export async function processEnvelope(
           await retireReplacedMessage(adminSupabase, meta.msg_id, scope, queueName);
           return false;
         }
-        await getGitProvider().syncRepoPermissions(org, repoName, courseSlug, githubUsernames, scope);
         recordMetric(
           adminSupabase,
           {
@@ -2508,7 +2453,10 @@ export async function processEnvelope(
         let applyGuardedRepositoryUpdate:
           | ((update: Database["public"]["Tables"]["repositories"]["Update"]) => Promise<boolean>)
           | undefined;
-        let carriedPrForCatch: Record<string, unknown> = {};
+        /** An earlier revision's open pull request, as the row recorded it. Set once the row is read. */
+        let carriedForRetry: Record<string, string | number | boolean | string[] | null | undefined> = {};
+        /** This job's hold on the repository, from before its first write until it returns. */
+        let lease: Awaited<ReturnType<typeof holdRepositoryLease>> = null;
 
         try {
           // Check to see if the repo is already up to date. Use full-SHA equality
@@ -2517,7 +2465,7 @@ export async function processEnvelope(
           const { data: currentRepo, error: currentRepoError } = await adminSupabase
             .from("repositories")
             .select(
-              "synced_handout_sha, synced_repo_sha, desired_handout_sha, sync_data, git_provider, assignments(latest_template_sha)"
+              "synced_handout_sha, synced_repo_sha, verified_handout_sha, desired_handout_sha, sync_data, git_provider, assignments(latest_template_sha)"
             )
             .eq("id", repository_id)
             .maybeSingle();
@@ -2558,7 +2506,11 @@ export async function processEnvelope(
           // synced_repo_sha makes the files the FIRST sync installed look like the
           // student's work, so the second sync skips its own machine-written content and
           // can block on it. Both sides of the comparison have to come from one moment.
-          const currentSyncedHandoutSha = currentRepo?.synced_handout_sha ?? from_sha;
+          //
+          // Null is an answer too: a seed left a commit whose handout isn't known. from_sha must not stand in for
+          // it, because the repository's files needn't come from that revision any more.
+          const currentSyncedHandoutSha = currentRepo.synced_handout_sha;
+          const start = syncStart(currentRepo);
           // The revision the row is WAITING for, read in the same breath. It is the only
           // ordering between two revisions available anywhere in this handler -- shas do not
           // compare -- and queueing sets it to the revision it queues, so a job whose to_sha is
@@ -2655,22 +2607,46 @@ export async function processEnvelope(
           // the row holding only the marker, so a redelivery read the PR fields out of an
           // object that no longer had them and the link was gone for good -- carried by nothing
           // into the blocked or terminal result that followed.
-          const priorSyncData = (currentRepo?.sync_data ?? {}) as {
-            pr_number?: number;
+          const priorSyncData = (currentRepo?.sync_data ?? {}) as RecordedSyncPullRequest & {
             pr_url?: string;
             pr_state?: string;
-            branch_name?: string;
           };
-          const carriedPr =
+          const carriedPr: typeof carriedForRetry =
             priorSyncData.pr_state === "open" && priorSyncData.pr_number
               ? {
                   pr_number: priorSyncData.pr_number,
                   pr_url: priorSyncData.pr_url,
                   pr_state: priorSyncData.pr_state,
-                  branch_name: priorSyncData.branch_name
+                  branch_name: priorSyncData.branch_name,
+                  // What its merge will deliver (see deliveredHandoutSha). Not when it left files to the student:
+                  // those paths are not carried, and without them the merge would look complete.
+                  ...(priorSyncData.unresolved_paths?.length
+                    ? {}
+                    : {
+                        handout_sha: priorSyncData.handout_sha,
+                        pr_head_sha: priorSyncData.pr_head_sha,
+                        base_branch: priorSyncData.base_branch,
+                        from_repo_sha: priorSyncData.from_repo_sha,
+                        from_verified_handout: priorSyncData.from_verified_handout,
+                        verifiable_delivery: priorSyncData.verifiable_delivery
+                      })
                 }
               : {};
-          carriedPrForCatch = carriedPr;
+          // The same, with all that is known about the pull request, for the states a retry of this job starts
+          // from. It would otherwise find the pull request without knowing which files that left to the student.
+          carriedForRetry =
+            "pr_number" in carriedPr
+              ? {
+                  ...carriedPr,
+                  handout_sha: priorSyncData.handout_sha,
+                  pr_head_sha: priorSyncData.pr_head_sha,
+                  base_branch: priorSyncData.base_branch,
+                  from_repo_sha: priorSyncData.from_repo_sha,
+                  from_verified_handout: priorSyncData.from_verified_handout,
+                  verifiable_delivery: priorSyncData.verifiable_delivery,
+                  unresolved_paths: priorSyncData.unresolved_paths
+                }
+              : {};
 
           // WHAT THIS JOB SAW WHEN IT STARTED, and the price of writing anything after the
           // long GitHub work without checking it is still true.
@@ -2710,6 +2686,13 @@ export async function processEnvelope(
             { requireOwnMarker }: { requireOwnMarker: boolean }
           ): Promise<boolean> => {
             let guarded = adminSupabase.from("repositories").update(update).eq("id", repository_id);
+            if (!requireOwnMarker) {
+              // The row was read before the lease was taken. A seed that finished in between can leave the handout
+              // columns alone and still replace the baseline this job would classify against.
+              const baseline = currentRepo.synced_repo_sha;
+              guarded =
+                baseline === null ? guarded.is("synced_repo_sha", null) : guarded.eq("synced_repo_sha", baseline);
+            }
             // `.eq` on a null value matches nothing in SQL, so a row that records no revision
             // needs `.is`. Getting this wrong would make every first sync of a repository look
             // stale and discard its own result.
@@ -2740,6 +2723,38 @@ export async function processEnvelope(
             return applied;
           };
           applyGuardedRepositoryUpdate = (update) => applyRepositoryUpdate(update, { requireOwnMarker: true });
+
+          /**
+           * Records what a finished sync delivered, the status and the commits in one statement. Postgres writes it
+           * only while this job holds the lease, its own marker is in place, and the row is still on the handout this
+           * job started from. A newer desired_handout_sha stays: the row then reads as behind, which it is. A new
+           * syncedRepoSha without a verifiedHandoutSha clears verified_handout_sha: it was verified at another commit.
+           */
+          const recordSync = async (
+            syncData: Json,
+            shas: { syncedRepoSha?: string | null; syncedHandoutSha?: string; verifiedHandoutSha?: string }
+          ): Promise<boolean> => {
+            // function-grants: service-role
+            const { data, error } = await adminSupabase.rpc("update_repository_metadata_with_lease", {
+              p_repository_id: repository_id,
+              p_owner_token: lease!.ownerToken,
+              p_check_expected_synced_handout_sha: true,
+              p_expected_synced_handout_sha: currentSyncedHandoutSha,
+              p_expected_sync_msg_id: meta.msg_id,
+              // Whatever blocked an earlier revision is settled by this outcome.
+              p_clear_sync_block: true,
+              p_sync_data: syncData,
+              p_desired_handout_sha: to_sha,
+              ...(shas.syncedRepoSha ? { p_synced_repo_sha: shas.syncedRepoSha } : {}),
+              ...(shas.syncedHandoutSha ? { p_synced_handout_sha: shas.syncedHandoutSha } : {}),
+              ...(shas.verifiedHandoutSha ? { p_verified_handout_sha: shas.verifiedHandoutSha } : {})
+            });
+            if (error) throw error;
+            if (data === true) return true;
+            lease!.assertHeld();
+            scope.setTag("sync_write_lost_race", "true");
+            return false;
+          };
 
           /**
            * What to do with a job whose write found the row already moved on.
@@ -2841,6 +2856,12 @@ export async function processEnvelope(
             return await requeueWithDelay(adminSupabase, envelope, 30, scope, queueName);
           };
 
+          // Taken before the first write and before anything reaches GitHub. Busy is not an error: the catch below
+          // must not record it on a row that the other job is working on.
+          lease = await holdRepositoryLease(adminSupabase, repository_id, "sync_repo_to_handout");
+          if (lease === null) throw new RepositoryLeaseBusyError(repository_id);
+          const signal = meta.signal ? AbortSignal.any([meta.signal, lease.signal]) : lease.signal;
+
           // Persist an "in_progress" marker BEFORE the long work. This gives us
           // (a) durable evidence of the attempt even if the Edge Function isolate
           // is killed mid-handler (e.g. memory limit exceeded) — without this,
@@ -2859,7 +2880,7 @@ export async function processEnvelope(
               {
                 sync_data: {
                   // Carried through the marker so a redelivery can still find it.
-                  ...carriedPr,
+                  ...carriedForRetry,
                   status: "in_progress",
                   started_at: new Date().toISOString(),
                   // The token every write after this one is matched against. pgmq gives each
@@ -2877,6 +2898,29 @@ export async function processEnvelope(
             return await retireStaleSync();
           }
 
+          /** Records why this attempt failed, and leaves the message to come back after its visibility timeout. */
+          const leaveForRedelivery = async (kind: string, reason: string): Promise<boolean> => {
+            scope.setTag("sync_redeliver_kind", kind);
+            const applied = await applyRepositoryUpdate(
+              {
+                sync_data: {
+                  ...carriedForRetry,
+                  last_sync_attempt: new Date().toISOString(),
+                  last_sync_error: reason,
+                  status: "error",
+                  error_kind: kind,
+                  msg_id: meta.msg_id,
+                  from_sha,
+                  to_sha
+                }
+              },
+              { requireOwnMarker: true }
+            );
+            if (!applied) return await retireStaleSync();
+            console.warn(`[sync] ${repository_full_name}: ${kind}; leaving msg_id=${meta.msg_id} for redelivery`);
+            return false;
+          };
+
           // For fork-based assignments (mode 2 / mode 3) GitHub already knows the
           // upstream — one call to POST /repos/{owner}/{repo}/merge-upstream
           // fast-forwards or merges the fork. Skip the PR-based handout-sync
@@ -2888,27 +2932,37 @@ export async function processEnvelope(
               "main",
               upstream_repo_full_name ?? null,
               scope,
-              meta.signal
+              signal
             );
+            lease.assertHeld();
+            // As when either engine below finds that: nothing is recorded as delivered, and the next attempt works with the
+            // new default branch.
+            if (merge.kind === "default_branch_moved") {
+              return await leaveForRedelivery("branch_moved_before_pr", merge.message);
+            }
             if (merge.kind === "synced" || merge.kind === "already_up_to_date") {
-              const applied = await applyRepositoryUpdate(
+              // GitHub merged the upstream itself, so anything that blocked a template_pr
+              // attempt on an earlier revision is delivered now.
+              const applied = await recordSync(
                 {
-                  synced_handout_sha: to_sha,
-                  synced_repo_sha: merge.mergedSha,
-                  desired_handout_sha: to_sha,
-                  // GitHub merged the upstream itself, so anything that blocked a template_pr
-                  // attempt on an earlier revision is delivered now.
-                  sync_blocked_at: null,
-                  sync_block_reason: null,
-                  sync_data: {
-                    last_sync_attempt: new Date().toISOString(),
-                    status: merge.kind === "synced" ? "merged_via_fork_sync" : "no_changes_needed",
-                    sync_strategy: "fork_merge_upstream",
-                    upstream_repo_full_name: upstream_repo_full_name ?? null,
-                    merge_sha: merge.mergedSha
-                  }
+                  last_sync_attempt: new Date().toISOString(),
+                  status: merge.kind === "synced" ? "merged_via_fork_sync" : "no_changes_needed",
+                  sync_strategy: "fork_merge_upstream",
+                  upstream_repo_full_name: upstream_repo_full_name ?? null,
+                  merge_sha: merge.mergedSha,
+                  upstream_sha: merge.upstreamSha
                 },
-                { requireOwnMarker: true }
+                {
+                  syncedHandoutSha: to_sha,
+                  syncedRepoSha: merge.mergedSha,
+                  // Only when GitHub merged this very revision: it merges the upstream's head, which can be another
+                  // one. And a fork of a student's earlier repository got that student's work, not the handout.
+                  verifiedHandoutSha:
+                    merge.upstreamSha === to_sha &&
+                    upstream_repo_full_name?.toLowerCase() === template_repo.toLowerCase()
+                      ? to_sha
+                      : undefined
+                }
               );
               if (!applied) return await retireStaleSync();
               recordMetric(
@@ -2962,6 +3016,7 @@ export async function processEnvelope(
             templateRepo: template_repo,
             fromSha: currentSyncedHandoutSha,
             toSha: to_sha,
+            fromVerifiedHandout: start.from_verified_handout,
             syncedRepoSha,
             autoMerge: true,
             waitBeforeMerge: 2000,
@@ -2982,9 +3037,11 @@ export async function processEnvelope(
                   repositoryId: repository_id,
                   retryCount: envelope.retry_count ?? 0,
                   jobId: String(meta.msg_id),
-                  signal: meta.signal
+                  signal
                 })
-              : await syncRepositoryToHandout(syncParams);
+              : await syncRepositoryToHandout({ ...syncParams, recordedPullRequest: priorSyncData, lease });
+          // Nothing is reported as delivered by a job that lost the repository on the way.
+          if (result.success) lease.assertHeld();
 
           if (!result.success) {
             // A TERMINAL failure is about this one repository and fails the same way on every
@@ -3057,36 +3114,16 @@ export async function processEnvelope(
               });
               return true;
             }
-            // A git failure about this job alone (a deadline, a full disk, a lost lease): nothing
+            // A failure about this job alone (a deadline, a full disk, a lost lease): nothing
             // here says GitHub is unhealthy, so it must not reach the generic path below, whose
             // requeue opens the `<org>:sync_repo_to_handout` circuit and pauses handout delivery
             // for the whole org over one slow repository. Record why on the row, guarded like
             // every other write and keeping this message's marker, and return false WITHOUT
             // archiving or requeueing: the message comes back after its visibility timeout, and
-            // the handout-sync worker's read cap dead-letters one that keeps failing. Only the git
-            // path sets redeliver_kind.
+            // the queue's read cap dead-letters one that keeps failing. The REST path sets
+            // redeliver_kind too, when somebody moved its branch (SyncRedeliveryError).
             if (result.redeliver_kind) {
-              scope.setTag("sync_redeliver_kind", result.redeliver_kind);
-              const applied = await applyRepositoryUpdate(
-                {
-                  sync_data: {
-                    ...carriedPr,
-                    last_sync_attempt: new Date().toISOString(),
-                    last_sync_error: result.error ?? result.redeliver_kind,
-                    status: "error",
-                    error_kind: result.redeliver_kind,
-                    msg_id: meta.msg_id,
-                    from_sha,
-                    to_sha
-                  }
-                },
-                { requireOwnMarker: true }
-              );
-              if (!applied) return await retireStaleSync();
-              console.warn(
-                `[sync] ${repository_full_name}: ${result.redeliver_kind}; leaving msg_id=${meta.msg_id} for redelivery`
-              );
-              return false;
+              return await leaveForRedelivery(result.redeliver_kind, result.error ?? result.redeliver_kind);
             }
             throw new Error(result.error || "Sync failed");
           }
@@ -3154,51 +3191,25 @@ export async function processEnvelope(
             // this guard exists to prevent. So when the helper reports no head, the baseline
             // stays where it is: their work keeps reading as theirs.
             const helperRepoHead = result.repo_head_sha;
-            const applied = await applyRepositoryUpdate(
+            const applied = await recordSync(
               {
-                synced_handout_sha: to_sha,
-                ...(helperRepoHead ? { synced_repo_sha: helperRepoHead } : {}),
-                desired_handout_sha: to_sha,
-                // This sync delivered everything the handout held, so whatever blocked an
-                // earlier revision no longer does.
-                sync_blocked_at: null,
-                sync_block_reason: null,
-                sync_data: {
-                  last_sync_attempt: new Date().toISOString(),
-                  status: "no_changes_needed"
-                }
+                last_sync_attempt: new Date().toISOString(),
+                status: "no_changes_needed",
+                ...(result.unresolved_paths?.length ? { unresolved_paths: result.unresolved_paths } : {})
               },
-              { requireOwnMarker: true }
+              {
+                syncedHandoutSha: to_sha,
+                syncedRepoSha: helperRepoHead,
+                verifiedHandoutSha: result.verified_delivered_handout_sha
+              }
             );
             if (!applied) return await retireStaleSync();
           } else {
-            const applied = await applyRepositoryUpdate(
-              {
-                // Not the envelope's from_sha: writing that back would move
-                // synced_handout_sha BACKWARDS when a newer sync has already advanced it.
-                synced_handout_sha: result.merged ? to_sha : currentSyncedHandoutSha,
-                synced_repo_sha: result.merged ? result.merge_sha : undefined,
-                desired_handout_sha: to_sha,
-                // Cleared on both shapes. A merge delivered the update; an open pull request is
-                // the thing the student has to act on, and the instructor has a link to click.
-                // Neither is a repo the Sync button should have to force its way past.
-                sync_blocked_at: null,
-                sync_block_reason: null,
-                sync_data: {
-                  pr_number: result.pr_number,
-                  pr_url: result.pr_url,
-                  pr_state: result.merged ? "merged" : "open",
-                  branch_name: `sync-to-${to_sha.substring(0, 7)}`,
-                  last_sync_attempt: new Date().toISOString(),
-                  merge_sha: result.merge_sha,
-                  // Files the sync left to the student even though a PR was opened for the
-                  // rest. Recorded so the instructor can name them after the PR is merged
-                  // and the row goes back to reading "Synced"; absent on a clean sync.
-                  unresolved_paths: result.unresolved_paths
-                }
-              },
-              { requireOwnMarker: true }
-            );
+            // The block is cleared on both shapes. A merge delivered the update; an open pull request is
+            // the thing the student has to act on, and the instructor has a link to click.
+            // Neither is a repo the Sync button should have to force its way past.
+            const { syncData, shas } = syncPullRequestOutcome(result, to_sha, priorSyncData, new Date(), start);
+            const applied = await recordSync(syncData as Json, shas);
             if (!applied) return await retireStaleSync();
           }
 
@@ -3216,6 +3227,14 @@ export async function processEnvelope(
           );
           return true;
         } catch (error) {
+          if (error instanceof RepositoryLeaseBusyError) throw error;
+          // Nor may a job that lost the repository write about it: another job may be working on it by now. An aborted
+          // request fails with an error of its own, so the lease is what tells.
+          if (error instanceof RepositoryLeaseLostError || lease?.signal.aborted) {
+            throw error instanceof RepositoryLeaseLostError
+              ? error
+              : new RepositoryLeaseLostError(repository_id, { cause: error });
+          }
           console.trace(error);
           // Update repository with error status -- guarded, so a job that has already lost the
           // race does not replace a live revision's state with its own failure. A zero-row
@@ -3223,12 +3242,13 @@ export async function processEnvelope(
           // repository is simply not the one that counts any more.
           const errMsg = error instanceof Error ? error.message : String(error);
           const nowIso = new Date().toISOString();
+          // The webhook ignores the merge of a pull request that isn't recorded here, so both branches carry it.
           const errorSyncData: Database["public"]["Tables"]["repositories"]["Update"] = isGitHubArchivedRepoError(error)
             ? {
                 sync_blocked_at: nowIso,
                 sync_block_reason: `repo_archived: ${errMsg}`,
                 sync_data: {
-                  ...carriedPrForCatch,
+                  ...carriedForRetry,
                   last_sync_attempt: nowIso,
                   last_sync_error: errMsg,
                   status: "error",
@@ -3238,7 +3258,7 @@ export async function processEnvelope(
               }
             : {
                 sync_data: {
-                  ...carriedPrForCatch,
+                  ...carriedForRetry,
                   last_sync_attempt: nowIso,
                   last_sync_error: errMsg,
                   status: "error"
@@ -3269,6 +3289,8 @@ export async function processEnvelope(
             Sentry.captureException(updateError, scope);
           }
           throw error;
+        } finally {
+          await lease?.release();
         }
       }
       case "fetch_repo_analytics": {
@@ -4106,6 +4128,26 @@ export async function processEnvelope(
       return false;
     }
 
+    // Another job holds the repository. Nothing failed: no retry is spent and no circuit opens.
+    if (error instanceof RepositoryLeaseBusyError) {
+      scope.setTag("deferred", "repository_lease_busy");
+      await requeueAndArchive(adminSupabase, envelope, leaseRetryDelaySeconds(), scope, queueName, meta, {
+        incrementRetryCount: false
+      });
+      return false;
+    }
+    // The job stopped because it could no longer prove it was the only writer. That says nothing about GitHub, so no
+    // circuit opens. It does cost a retry: a job that loses its lease every time must end in the dead-letter queue.
+    if (error instanceof RepositoryLeaseLostError) {
+      scope.setTag("deferred", "repository_lease_lost");
+      if ((envelope.retry_count ?? 0) < MAX_LEASE_LOST_RETRIES) {
+        await requeueAndArchive(adminSupabase, envelope, leaseRetryDelaySeconds(), scope, queueName, meta);
+        return false;
+      }
+      Sentry.captureException(error, scope);
+      await deadLetterAndArchive(adminSupabase, envelope, meta, error, scope, queueName);
+      return false;
+    }
     // Handle GitHub rate limits by re-queueing with a visibility delay
     console.trace(error);
     const rt = detectRateLimitType(error);
@@ -4350,16 +4392,20 @@ export async function processEnvelope(
               throw new Error(`no repositories row matched ${eo}/${ern} in class ${envelope.class_id}`);
           } else if (error instanceof RepositoryMissingError) {
             // sync_repo_permissions envelopes carry no repo_id (enqueue_github_sync_repo_permissions
-            // takes org + repo, not a row id), so match on the full name the error actually
-            // confirmed missing. Not scoped by class_id: `(git_provider, repository)` is unique
-            // and this filters on GitHub, so it touches at most one row, and the envelope's class_id
-            // is absent on some paths.
-            const { data: rows, error: e } = await adminSupabase
-              .from("repositories")
-              .update(repoUpdate)
-              .eq("git_provider", "github")
-              .eq("repository", error.fullName)
-              .select("id");
+            // takes org + repo, not a row id), so park the row that the sync looked up. Looking it up
+            // again by name could find another class's: a row can be stored without its organization,
+            // and then a row elsewhere can have the full name.
+            // Without one, match on the full name the error confirmed missing, in the envelope's class.
+            // An old envelope has no class. `(git_provider, repository)` is unique, so that still
+            // touches at most one row.
+            const update = adminSupabase.from("repositories").update(repoUpdate);
+            const byName = () => {
+              const named = update.eq("git_provider", "github").eq("repository", error.fullName);
+              return envelope.class_id ? named.eq("class_id", envelope.class_id) : named;
+            };
+            const { data: rows, error: e } = await (
+              resolvedRepositoryId !== undefined ? update.eq("id", resolvedRepositoryId) : byName()
+            ).select("id");
             if (e) throw e;
             if (!rows?.length) {
               // Most likely an owner/repo casing difference between the envelope and the stored

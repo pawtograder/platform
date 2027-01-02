@@ -39,7 +39,10 @@ export default function CreateSubmissionForStudentDialog({
   const roles = useUserRolesWithProfiles();
   const { data: groupsData } = useList({
     resource: "assignment_groups",
-    filters: [{ field: "assignment_id", operator: "eq", value: assignmentId }],
+    filters: [
+      { field: "assignment_id", operator: "eq", value: assignmentId },
+      { field: "archived_at", operator: "null", value: null }
+    ],
     pagination: { pageSize: 1000 },
     queryOptions: { enabled: open && groupConfig !== "individual" }
   });

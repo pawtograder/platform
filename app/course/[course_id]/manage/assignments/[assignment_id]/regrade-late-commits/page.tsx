@@ -73,6 +73,9 @@ function DeltaBadge({ current, next }: { current: number | null; next: number | 
   return <Badge colorPalette="gray">0</Badge>;
 }
 
+const ARCHIVED_GROUP_TEXT = "Archived groups' submissions are frozen";
+const UNVERIFIED_GROUP_TEXT = "Could not check whether this group is archived. The page tries again shortly.";
+
 export default function RegradeLateCommitsPage() {
   const { course_id, assignment_id } = useParams();
   const isInstructor = useIsInstructor();
@@ -87,6 +90,9 @@ export default function RegradeLateCommitsPage() {
   const [candidates, setCandidates] = useState<DeadlineRegradeCandidate[]>([]);
   const [comparisons, setComparisons] = useState<Map<number, RegradeComparison>>(new Map());
   const [names, setNames] = useState<Record<string, string>>({});
+  const [archivedGroupIds, setArchivedGroupIds] = useState<Set<number>>(new Set());
+  // False until a check for archived groups succeeds. Until then no group can be graded or promoted.
+  const [archivedStatusLoaded, setArchivedStatusLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<Busy>({});
@@ -102,6 +108,29 @@ export default function RegradeLateCommitsPage() {
   const formatTime = useCallback(
     (iso: string | null | undefined) => (iso ? formatInTimeZone(new Date(iso), timeZone, "MMM d, h:mm a zzz") : "—"),
     [timeZone]
+  );
+
+  // A group can be archived while the page is open, so every refresh reads this. Names need only one read.
+  const loadArchivedGroupIds = useCallback(
+    async (rows: DeadlineRegradeCandidate[], isCurrent: () => boolean) => {
+      const groupIds = Array.from(new Set(rows.map((r) => r.assignment_group_id).filter(Boolean))) as number[];
+      const archived = new Set<number>();
+      const CHUNK = 200;
+      for (let i = 0; i < groupIds.length; i += CHUNK) {
+        const { data, error } = await supabase
+          .from("assignment_groups")
+          .select("id")
+          .in("id", groupIds.slice(i, i + CHUNK))
+          .not("archived_at", "is", null);
+        // Keep what the last refresh found. The database refuses to promote for an archived group anyway.
+        if (error) return;
+        data.forEach((g) => archived.add(g.id));
+      }
+      if (!isCurrent()) return;
+      setArchivedGroupIds(archived);
+      setArchivedStatusLoaded(true);
+    },
+    [supabase]
   );
 
   const loadNames = useCallback(
@@ -155,9 +184,12 @@ export default function RegradeLateCommitsPage() {
       }
       setCandidates(rows);
       setComparisons(cmp);
-      if (opts.names !== false) await loadNames(rows, isCurrent);
+      await Promise.all([
+        loadArchivedGroupIds(rows, isCurrent),
+        opts.names !== false ? loadNames(rows, isCurrent) : undefined
+      ]);
     },
-    [supabase, loadNames]
+    [supabase, loadArchivedGroupIds, loadNames]
   );
 
   // Initial load: resolve the batch (from ?batch= or the latest open batch).
@@ -173,6 +205,7 @@ export default function RegradeLateCommitsPage() {
       setLoading(true);
       setError(null);
       setReplacement(null);
+      setArchivedStatusLoaded(false);
       try {
         let b: DeadlineRegradeBatch | null = null;
         if (batchParam) {
@@ -219,12 +252,34 @@ export default function RegradeLateCommitsPage() {
     };
   }, [pollMs, batch, refresh, stagingAll]);
 
+  const isArchived = useCallback(
+    (c: DeadlineRegradeCandidate) => c.assignment_group_id !== null && archivedGroupIds.has(c.assignment_group_id),
+    [archivedGroupIds]
+  );
+
+  /** Why the commit can't be graded or promoted, or undefined when it can. */
+  const frozenReason = useCallback(
+    (c: DeadlineRegradeCandidate) => {
+      if (isArchived(c)) return ARCHIVED_GROUP_TEXT;
+      return c.assignment_group_id !== null && !archivedStatusLoaded ? UNVERIFIED_GROUP_TEXT : undefined;
+    },
+    [isArchived, archivedStatusLoaded]
+  );
+
+  // The group can be archived while the confirmation is open.
+  useEffect(() => {
+    if (!confirmPromote || !isArchived(confirmPromote.candidate)) return;
+    setConfirmPromote(null);
+    toaster.create({ title: "Nothing was promoted", description: `${ARCHIVED_GROUP_TEXT}.`, type: "warning" });
+  }, [confirmPromote, isArchived]);
+
+  // An archived group's commits stay in the batch as history, so it is named, not hidden.
   const nameFor = useCallback(
     (c: DeadlineRegradeCandidate) =>
       c.assignment_group_id
-        ? (names[`g:${c.assignment_group_id}`] ?? `Group ${c.assignment_group_id}`)
+        ? `${names[`g:${c.assignment_group_id}`] ?? `Group ${c.assignment_group_id}`}${isArchived(c) ? " (archived)" : ""}`
         : (names[`p:${c.profile_id}`] ?? c.profile_id ?? "Unknown"),
-    [names]
+    [names, isArchived]
   );
 
   const setRowBusy = (id: number, state: Busy[number]) => setBusy((prev) => ({ ...prev, [id]: state }));
@@ -385,7 +440,7 @@ export default function RegradeLateCommitsPage() {
 
   const handleStageAll = useCallback(async () => {
     const pending = candidates.filter(
-      (c) => c.decision === "pending" && c.staged_status !== "graded" && !isActivelyGrading(c)
+      (c) => c.decision === "pending" && c.staged_status !== "graded" && !isActivelyGrading(c) && !frozenReason(c)
     );
     setStagingAll(true);
     try {
@@ -432,7 +487,7 @@ export default function RegradeLateCommitsPage() {
       // A failed request may still have reserved its candidate, so reload once.
       await refresh(batch, { names: false }).catch(() => undefined);
     }
-  }, [candidates, supabase, errorRole, nameFor, refresh, batch]);
+  }, [candidates, frozenReason, supabase, errorRole, nameFor, refresh, batch]);
 
   const handleFinish = useCallback(
     async (status: "dismissed" | "applied") => {
@@ -602,6 +657,7 @@ export default function RegradeLateCommitsPage() {
             const currentScore = isApplied ? c.current_score : (cmp?.current_score ?? null);
             const newScore = cmp?.staged_score ?? c.staged_score;
             const newer = !isApplied && !!cmp?.newer_than_candidate;
+            const frozen = frozenReason(c);
             return (
               <Table.Row key={c.id} opacity={isSkipped ? 0.5 : 1}>
                 <Table.Cell>{nameFor(c)}</Table.Cell>
@@ -736,7 +792,8 @@ export default function RegradeLateCommitsPage() {
                           size="xs"
                           variant="subtle"
                           loading={rowBusy === "staging" || grading}
-                          disabled={stagingAll}
+                          disabled={stagingAll || !!frozen}
+                          title={frozen}
                           onClick={() => handleStage(c)}
                         >
                           {c.staged_status === "none" ? "Grade" : "Retry grading"}
@@ -760,9 +817,9 @@ export default function RegradeLateCommitsPage() {
                           colorPalette="green"
                           loading={rowBusy === "applying"}
                           // A retry is running; its result will replace this one.
-                          // A newer push is never replaced (the database refuses too).
-                          disabled={grading || newer || !cmp}
-                          title={newer ? "The active submission was pushed after this commit" : undefined}
+                          // A newer push or archived group is never replaced (the database refuses too).
+                          disabled={grading || newer || !cmp || !!frozen}
+                          title={frozen ?? (newer ? "The active submission was pushed after this commit" : undefined)}
                           onClick={() => handleApply(c)}
                         >
                           Promote

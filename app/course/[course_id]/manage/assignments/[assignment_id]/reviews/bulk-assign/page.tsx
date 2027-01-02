@@ -234,6 +234,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
     const buildMap = (
       rows: Array<{
         id: number;
+        archived_at?: string | null;
         mentor_profile_id?: string | null;
         assignment_groups_members?: { profile_id: string }[];
       }>
@@ -241,6 +242,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
       const memberMap = new Map<number, string[]>();
       const mentorMap = new Map<number, string>();
       for (const row of rows) {
+        if (row.archived_at != null) continue;
         const members = row.assignment_groups_members?.map((m) => m.profile_id) ?? [];
         memberMap.set(row.id, members);
         if (row.mentor_profile_id) {
@@ -1037,7 +1039,8 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
     const { data: groups, error: groupsError } = await supabase
       .from("assignment_groups")
       .select("id, assignment_groups_members(profile_id)")
-      .eq("assignment_id", assignmentIdNum);
+      .eq("assignment_id", assignmentIdNum)
+      .is("archived_at", null);
     if (groupsError) throw groupsError;
 
     const groupIdToMembers = new Map<number, string[]>();

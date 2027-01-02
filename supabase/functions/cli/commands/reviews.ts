@@ -165,7 +165,7 @@ async function fetchReviewAssignments(
           "review_assignment_rubric_parts(rubric_part_id, " +
           "rubric_parts!review_assignment_rubric_parts_rubric_part_id_fkey(id, name)), " +
           "submission_reviews(id, name, completed_at, total_score, released, grader), " +
-          "submissions(id, ordinal, is_active, profile_id, assignment_group_id)"
+          "submissions(id, ordinal, is_active, profile_id, assignment_group_id, assignment_groups(archived_at))"
       )
       .eq("assignment_id", assignmentId);
 
@@ -191,6 +191,12 @@ async function fetchReviewAssignments(
 /** `fetchReviewAssignments` yields loose rows; narrow them for the status rule. */
 function isComplete(row: Record<string, unknown>): boolean {
   return isReviewComplete(row as unknown as ReviewAssignmentStatusRow);
+}
+
+/** Whether the submission a review row embeds belongs to an archived group. Its reviews can't change. */
+function isGroupArchived(row: Record<string, unknown>): boolean {
+  const submission = row.submissions as { assignment_groups?: { archived_at: string | null } | null } | null;
+  return submission?.assignment_groups?.archived_at != null;
 }
 
 async function handleReviewsList(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
@@ -288,8 +294,9 @@ async function handleReviewsList(ctx: MCPAuthContext, params: Record<string, unk
 
   const matching = allRows.filter((r) => {
     if (status === "all") return true;
-    const complete = isComplete(r);
-    return status === "completed" ? complete : !complete;
+    if (status === "completed") return isComplete(r);
+    // No one can finish a review of an archived group, so it is not pending work.
+    return !isComplete(r) && !isGroupArchived(r);
   });
 
   const rows = matching.slice(offset, offset + limit);
@@ -314,6 +321,7 @@ async function handleReviewsList(ctx: MCPAuthContext, params: Record<string, unk
       submission_id: r.submission_id,
       submission_ordinal: submission?.ordinal ?? null,
       submission_is_active: submission?.is_active ?? null,
+      group_archived: isGroupArchived(r),
       submission_review_id: r.submission_review_id,
       rubric_id: r.rubric_id,
       rubric_part_ids: parts.map((part) => part.rubric_part_id),
@@ -348,7 +356,7 @@ async function handleReviewsList(ctx: MCPAuthContext, params: Record<string, unk
         /** Every row matching the filter, not just this page. */
         matching: matching.length,
         completed: allRows.filter((r) => isComplete(r)).length,
-        pending: allRows.filter((r) => !isComplete(r)).length,
+        pending: allRows.filter((r) => !isComplete(r) && !isGroupArchived(r)).length,
         offset,
         truncated: offset + rows.length < matching.length,
         /** Pass as --offset to continue past a truncated page. */
@@ -628,7 +636,7 @@ async function runReviewsAssign(
   /** Stale rows left alone because the active submission is already covered. */
   let staleCollisionCount = 0;
   /** Submissions kept out of the pool, reported so the operator can see why. */
-  let submissionsExcluded = { stubs: 0, dropped_students: 0, ingestion_pending: 0 };
+  let submissionsExcluded = { stubs: 0, dropped_students: 0, ingestion_pending: 0, archived_groups: 0 };
   /** review_assignment id -> deadline to restore after the RPC rewrites it. */
   let deadlinesToRestore = new Map<number, string>();
   /** Stale rows not repointed because their reviewer must not have the current submission. */
@@ -694,14 +702,20 @@ async function runReviewsAssign(
     const submissionIds = [...new Set(drafts.map((d) => d.submission_id))];
     // Batched: an `.in()` of more than max_rows ids would come back truncated and
     // report perfectly good submissions as not belonging to the assignment.
-    const validSubmissions: Array<{ id: number; is_active: boolean; ingestion_pending: boolean | null }> = [];
+    type ManifestSubmissionRow = {
+      id: number;
+      is_active: boolean;
+      ingestion_pending: boolean | null;
+      assignment_groups: { archived_at: string | null } | null;
+    };
+    const validSubmissions: ManifestSubmissionRow[] = [];
     for (let i = 0; i < submissionIds.length; i += 500) {
       const batch = submissionIds.slice(i, i + 500);
-      const rows = await pageAll<{ id: number; is_active: boolean; ingestion_pending: boolean | null }>(
+      const rows = await pageAll<ManifestSubmissionRow>(
         () =>
           supabase
             .from("submissions")
-            .select("id, is_active, ingestion_pending")
+            .select("id, is_active, ingestion_pending, assignment_groups(archived_at)")
             .eq("assignment_id", assignment.id)
             .in("id", batch)
             .order("id", { ascending: true }),
@@ -715,6 +729,16 @@ async function runReviewsAssign(
     if (badSubmissions.length > 0) {
       throw new CLICommandError(
         `These submission ids do not belong to assignment ${assignment.id}: ${badSubmissions.join(", ")}`,
+        400
+      );
+    }
+
+    const archivedSubmissions = validSubmissions
+      .filter((sub) => sub.assignment_groups?.archived_at)
+      .map((sub) => sub.id);
+    if (archivedSubmissions.length > 0) {
+      throw new CLICommandError(
+        `These submissions belong to archived groups, so their reviews can't change: ${archivedSubmissions.join(", ")}`,
         400
       );
     }
@@ -834,22 +858,28 @@ async function runReviewsAssign(
       );
     }
 
-    const allActive = await pageAll<{
+    const activeSubmissions = await pageAll<{
       id: number;
       profile_id: string | null;
       assignment_group_id: number | null;
       submitted_via: string | null;
       ingestion_pending: boolean | null;
+      assignment_groups: { archived_at: string | null } | null;
     }>(
       () =>
         supabase
           .from("submissions")
-          .select("id, profile_id, assignment_group_id, submitted_via, ingestion_pending")
+          .select(
+            "id, profile_id, assignment_group_id, submitted_via, ingestion_pending, assignment_groups(archived_at)"
+          )
           .eq("assignment_id", assignment.id)
           .eq("is_active", true)
           .order("id", { ascending: true }),
       "Failed to load submissions"
     );
+
+    // An archived group's submission can still be active, but its reviews are frozen.
+    const allActive = activeSubmissions.filter((s) => !s.assignment_groups?.archived_at);
 
     const activeProfiles = new Set(
       (
@@ -878,7 +908,10 @@ async function runReviewsAssign(
     });
     const submissions = assignable.submissions;
     plannedSubmissions = submissions;
-    submissionsExcluded = assignable.excluded;
+    submissionsExcluded = {
+      ...assignable.excluded,
+      archived_groups: activeSubmissions.length - allActive.length
+    };
 
     if (submissions.length === 0) {
       if (submissionsExcluded.ingestion_pending > 0) {

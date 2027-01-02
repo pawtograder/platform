@@ -5,7 +5,7 @@
  * Every series is `pawtograder_handout_sync_*`. The chart reads two of them today:
  * `pawtograder_handout_sync_work_bytes` and `pawtograder_handout_sync_work_limit_bytes`, divided
  * per pod by PawtograderHandoutSyncWorkDiskHigh. The queue series for `handout_sync` (depth,
- * oldest message) are NOT here: the metrics edge function reports them for every queue, so they
+ * oldest message) and for `repository_seed` are NOT here: the metrics edge function reports them for every queue, so they
  * exist even when the worker runs 0 replicas.
  *
  * Series:
@@ -17,9 +17,9 @@
  * | `pawtograder_handout_sync_concurrency` | gauge | |
  * | `pawtograder_handout_sync_jobs_in_flight` | gauge | |
  * | `pawtograder_handout_sync_poll_loop_last_tick_timestamp_seconds` | gauge | |
- * | `pawtograder_handout_sync_jobs_total` | counter | `kind` (sync, shadow), `outcome` |
+ * | `pawtograder_handout_sync_jobs_total` | counter | `kind` (sync, shadow, seed), `outcome` |
  * | `pawtograder_handout_sync_job_duration_seconds` | histogram | `kind` |
- * | `pawtograder_handout_sync_heartbeats_total` | counter | `result` (ok, error, lost) |
+ * | `pawtograder_handout_sync_heartbeats_total` | counter | `result` (ok, error, lost, lease_lost) |
  * | `pawtograder_handout_sync_shadow_messages_total` | counter | `result` (recorded, record_failed, rejected) |
  * | `pawtograder_handout_sync_git_calls_total` | counter | `op`, `result` (ok, failed, killed) |
  * | `pawtograder_handout_sync_git_duration_seconds` | histogram | `op` |
@@ -29,7 +29,10 @@
  * `outcome` is `ok` (archived), `ok_not_owner` (finished, but another reader held the message by
  * the time of the claim-checked ack, so it was left to that holder), `failed` (processEnvelope returned false: requeued, dead-lettered
  * or left for redelivery), `error` (the job threw), or
- * `aborted_deadline`, `aborted_lost`, `aborted_shutdown` when the worker aborted it.
+ * `aborted_deadline`, `aborted_lost`, `aborted_vt_lapsing`, `aborted_lease_lost`,
+ * `aborted_shutdown` when the worker aborted it. A seed's outcome is the `repository_seed_jobs`
+ * status it ended in, `lease_busy`, `retry` or `dead_lettered`, with `_not_owner` appended when
+ * another reader held the message by then.
  */
 import type { GitLogEntry } from "../_shared/gitSync/runGit.ts";
 
@@ -77,7 +80,7 @@ function label(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
 }
 
-export type JobKind = "sync" | "shadow";
+export type JobKind = "sync" | "shadow" | "seed";
 
 /** The point-in-time values `/metrics` reads from the worker at each scrape. */
 export interface WorkerGauges {
@@ -102,7 +105,7 @@ export class WorkerMetrics {
     this.#jobDuration.observe(`kind="${kind}"`, seconds);
   }
 
-  heartbeat(result: "ok" | "error" | "lost"): void {
+  heartbeat(result: "ok" | "error" | "lost" | "lease_lost"): void {
     this.#heartbeats.inc(`result="${result}"`);
   }
 

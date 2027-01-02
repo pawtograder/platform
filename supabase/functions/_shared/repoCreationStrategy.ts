@@ -45,6 +45,12 @@ export type StudentIdentity = {
    * assignments is the policy in use.
    */
   group_name?: string | null;
+  /**
+   * `repositories.fork_upstream_repository` of the row being created again. It decides alone: when that repository
+   * is gone or failed, nothing is created. A match by name could find a different group once the upstream group is
+   * archived and its name is reused.
+   */
+  fork_upstream_repository?: string | null;
   /** Human description used in error messages. */
   display_name?: string;
 };
@@ -58,6 +64,8 @@ export type SourceRepoRow = {
   profile_id?: string | null;
   assignment_group_id?: number | null;
   group_name?: string | null;
+  /** An archived group is never matched by name, only as a recorded upstream. */
+  group_archived_at?: string | null;
   is_github_ready?: boolean;
   creation_error?: string | null;
 };
@@ -76,6 +84,10 @@ export type RepoCreationStrategy =
  * per-assignment repo, given the assignment's repo_mode and (for mode 3) the
  * list of repos on the source assignment.
  *
+ * `recordedUpstreamRepos` are repositories that existing rows record as their upstream. They can belong to an
+ * assignment that is no longer the source, so they answer only for a recorded upstream and are never matched by
+ * student or group name.
+ *
  * Returns a `skip` variant with an actionable error message rather than
  * throwing — the caller usually wants to surface the error in a list with
  * other per-student outcomes rather than failing the whole batch.
@@ -83,7 +95,8 @@ export type RepoCreationStrategy =
 export function resolveRepoCreationStrategy(
   assignment: AssignmentForRepoCreation,
   student: StudentIdentity,
-  sourceAssignmentRepos: SourceRepoRow[] = []
+  sourceAssignmentRepos: SourceRepoRow[] = [],
+  recordedUpstreamRepos: SourceRepoRow[] = []
 ): RepoCreationStrategy {
   switch (assignment.repo_mode) {
     case "none":
@@ -128,6 +141,12 @@ export function resolveRepoCreationStrategy(
           error: `Assignment ${assignment.id} is configured for fork_from_prior_assignment but has no source_assignment_id`
         };
       }
+      if (student.fork_upstream_repository) {
+        return resolveRecordedUpstream(student.fork_upstream_repository, [
+          ...sourceAssignmentRepos,
+          ...recordedUpstreamRepos
+        ]);
+      }
       const sourceRepo = findSourceRepo(student, sourceAssignmentRepos);
       if (!sourceRepo) {
         const who = student.display_name || student.group_name || student.profile_id || "(unknown)";
@@ -146,10 +165,31 @@ export function resolveRepoCreationStrategy(
   }
 }
 
+/**
+ * A row whose creation failed has no repository behind it to fork. One that is not ready but has no error is still
+ * being created, and the fork job retries until it exists. The SQL queueing functions use the same rule.
+ */
+function canBeForked(repo: SourceRepoRow): boolean {
+  return Boolean(repo.is_github_ready) || !repo.creation_error;
+}
+
+/** The recorded upstream or an error that says what to fix, as _fork_upstream_problem() in SQL does. */
+function resolveRecordedUpstream(upstream: string, knownRepos: SourceRepoRow[]): RepoCreationStrategy {
+  const recorded = knownRepos.find((r) => r.repository.toLowerCase() === upstream.toLowerCase());
+  if (recorded && canBeForked(recorded)) {
+    return { kind: "create", creationMethod: "fork", sourceRepo: recorded.repository };
+  }
+  return {
+    kind: "skip",
+    reason: "missing_source",
+    error: recorded
+      ? `This repository is a fork of ${upstream}, which could not be created. Fix that repository on the earlier assignment first, then use Retry.`
+      : `This repository is a fork of ${upstream}, which Pawtograder no longer has a record of. Restore that repository, or choose another assignment to fork from, then use Retry.`
+  };
+}
+
 function findSourceRepo(student: StudentIdentity, sourceAssignmentRepos: SourceRepoRow[]): SourceRepoRow | null {
-  // A row whose creation failed has no repository behind it to fork. One that is not ready but has no error is still
-  // being created, and the fork job retries until it exists. The SQL queueing functions use the same rule.
-  const sourceRepos = sourceAssignmentRepos.filter((r) => r.is_github_ready || !r.creation_error);
+  const sourceRepos = sourceAssignmentRepos.filter(canBeForked);
   if (student.profile_id) {
     return sourceRepos.find((r) => r.profile_id === student.profile_id) ?? null;
   }
@@ -159,7 +199,7 @@ function findSourceRepo(student: StudentIdentity, sourceAssignmentRepos: SourceR
   // caller is working within a single assignment's id space (e.g. tests or
   // same-assignment re-runs). Mode-3 callers should always supply group_name.
   if (student.group_name) {
-    return sourceRepos.find((r) => r.group_name === student.group_name) ?? null;
+    return sourceRepos.find((r) => r.group_name === student.group_name && !r.group_archived_at) ?? null;
   }
   if (student.assignment_group_id != null) {
     return sourceRepos.find((r) => r.assignment_group_id === student.assignment_group_id) ?? null;

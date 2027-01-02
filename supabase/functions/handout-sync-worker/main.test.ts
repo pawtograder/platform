@@ -5,13 +5,16 @@
  * is fenced. No Supabase stack; git runs only for the startup check. The end-to-end cases are in
  * tests/manual/handout_sync_worker/.
  */
-import { assert, assertEquals } from "jsr:@std/assert@^1";
+import { assert, assertEquals, assertRejects } from "jsr:@std/assert@^1";
+import { FakeTime } from "jsr:@std/testing@^1/time";
 
 // GitHubWrapper, which the worker imports through the git path, builds a GitHub App at import time
 // and needs a non-empty private key. Nothing here authenticates. A static import would hoist above
 // this line.
 Deno.env.set("GITHUB_PRIVATE_KEY_STRING", Deno.env.get("GITHUB_PRIVATE_KEY_STRING") || "test-placeholder-key");
-const { HandoutSyncWorker, rpcTimeoutFor } = await import("./main.ts");
+const { HandoutSyncWorker, rpcTimeoutFor, runWorker } = await import("./main.ts");
+const { ProviderReadinessCache } = await import("./readiness.ts");
+const { checkForgejoWorkerLogin } = await import("../_shared/ForgejoWrapper.ts");
 type WorkerConfig = import("./main.ts").WorkerConfig;
 
 const MSG_ID = 42;
@@ -549,6 +552,8 @@ for (const shadow of [false, true]) {
         }
         if (path.endsWith("/repositories") && request.method === "PATCH") return json(200, [{ id: 7 }]);
         if (/handout_worker_(ack|requeue|dead_letter)$/.test(path)) return json(200, "not_owner");
+        // Each attempt gets the lease: Postgres would refuse the second until the first one's lapses.
+        if (path.endsWith("/rpc/acquire_repository_git_lease")) return json(200, true);
         return json(200, []);
       };
 
@@ -783,6 +788,887 @@ Deno.test("healthz: a partly fenced pod with a free slot stays healthy", async (
     await running;
   } finally {
     unwedge();
+    await Deno.remove(workDir, { recursive: true });
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Repository seeds
+// ---------------------------------------------------------------------------------------------
+
+type SeedHooks = NonNullable<import("./main.ts").WorkerTestHooks["seed"]>;
+type SeedRun = NonNullable<SeedHooks["run"]>;
+type SeedProvider = ReturnType<NonNullable<SeedHooks["provider"]>>;
+
+const SEED_JOB_ID = 5;
+const SEED_MSG = { msg_id: 77, read_ct: 2 };
+
+/** For real pauses while a test's clock is faked. */
+const realSetTimeout = setTimeout;
+
+/**
+ * Runs one `repository_seed` message. `rpc` answers named RPCs, with a `Response` for a failure or a promise for a
+ * slow one; `run` stands in for the git engine. `fakeClock` moves the worker's clock 100 ms at a time.
+ */
+async function runOneSeed(options: {
+  run?: SeedRun;
+  provider?: Partial<SeedProvider>;
+  rpc?: Record<string, (body: Record<string, unknown>, nth: number) => unknown>;
+  retryCount?: number;
+  readCt?: number;
+  jobStatus?: string;
+  job?: Record<string, unknown>;
+  fakeClock?: boolean;
+  dispatchGrading?: SeedHooks["dispatchGrading"];
+}) {
+  const workDir = await Deno.makeTempDir({ prefix: "hsw-seed-" });
+  const calls: Call[] = [];
+  const counts: Record<string, number> = {};
+  const job: Record<string, unknown> = {
+    id: SEED_JOB_ID,
+    class_id: 9,
+    assignment_id: 3,
+    git_provider: "github",
+    source_repository_id: 1,
+    target_repository_id: 2,
+    target_group_id: 8,
+    target_profile_id: null,
+    source_sha: "c".repeat(40),
+    approved_recipient_profile_ids: ["p"],
+    mode: "seed_main",
+    attempts: 0,
+    status: options.jobStatus ?? "pending",
+    ...options.job
+  };
+  const repo = (id: number, repository: string) => ({
+    id,
+    repository,
+    profile_id: null,
+    assignment_group_id: 6 + id,
+    provisioning_base_sha: null,
+    provisioning_handout_sha: null,
+    verified_handout_sha: null,
+    desired_handout_sha: null,
+    synced_repo_sha: null
+  });
+  const json = (status: number, body: unknown) =>
+    new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+  const defaults: Record<string, unknown> = {
+    acquire_repository_git_lease: true,
+    renew_repository_git_lease: true,
+    release_repository_git_lease: true,
+    seed_worker_set_vt: true,
+    seed_worker_ack: "acked",
+    seed_worker_requeue: "requeued",
+    seed_worker_dead_letter: "dead_lettered",
+    enqueue_post_seed_handout_sync: true,
+    get_github_circuit: [],
+    _seed_target_recipient_ids: ["p"]
+  };
+  const fetchStub: typeof fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    const text = request.method === "GET" ? "" : await request.text();
+    const body = text ? JSON.parse(text) : null;
+    calls.push({ path: url.pathname, body });
+    const rpc = url.pathname.match(/\/rpc\/(\w+)$/)?.[1];
+    if (rpc) {
+      const nth = (counts[rpc] = (counts[rpc] ?? 0) + 1);
+      if (rpc === "seed_worker_read") {
+        if (nth > 1) return json(200, []);
+        const message = {
+          method: "seed_repo_from_source",
+          seed_job_id: SEED_JOB_ID,
+          args: {},
+          retry_count: options.retryCount ?? 0
+        };
+        const read_ct = options.readCt ?? SEED_MSG.read_ct;
+        return json(200, [{ ...SEED_MSG, read_ct, enqueued_at: new Date().toISOString(), vt: "", message }]);
+      }
+      const answer = await options.rpc?.[rpc]?.(body, nth);
+      if (answer instanceof Response) return answer;
+      if (answer !== undefined) return json(200, answer);
+      return json(200, rpc in defaults ? defaults[rpc] : []);
+    }
+    if (url.pathname.endsWith("/repository_seed_jobs")) {
+      if (request.method === "PATCH") {
+        Object.assign(job, body);
+        return json(200, [{ id: SEED_JOB_ID }]);
+      }
+      return json(200, [job]);
+    }
+    if (url.pathname.endsWith("/repositories")) {
+      const both = [repo(1, "org/source"), repo(2, "org/target")];
+      return json(200, url.search.includes("id=eq.") ? [both[1]] : both);
+    }
+    if (url.pathname.endsWith("/assignments")) {
+      return json(200, {
+        template_repo: "org/handout",
+        latest_template_sha: "a".repeat(40),
+        repo_mode: "template_only_staff",
+        classes: { slug: "cs1" }
+      });
+    }
+    return json(200, []);
+  };
+  const worker = new HandoutSyncWorker(config(workDir), {
+    fetch: fetchStub,
+    assertGitRuntime: STUB_GIT_RUNTIME,
+    seed: {
+      dispatchGrading: options.dispatchGrading,
+      run:
+        options.run ??
+        (() => Promise.resolve({ status: "completed", resultSha: "b".repeat(40), needsHandoutSync: false })),
+      provider: () =>
+        ({
+          credentialsFor: () => Promise.resolve({ token: "t" }),
+          confirmCollaborators: () => Promise.resolve(),
+          findPullRequests: () => Promise.resolve([]),
+          getPullRequest: () => Promise.reject(new Error("not used")),
+          openPullRequest: () => Promise.reject(new Error("not used")),
+          ...options.provider
+        }) as SeedProvider
+    }
+  });
+  let clock: FakeTime | undefined;
+  try {
+    await worker.start();
+    if (options.fakeClock) clock = new FakeTime();
+    const pause = async () => {
+      // Responses are read on the real event loop, so give it a turn between steps of the fake clock.
+      await new Promise((resolve) => realSetTimeout(resolve, clock ? 2 : 25));
+      await clock?.tickAsync(100);
+    };
+    const running = worker.run();
+    const deadline = Date.now() + 15_000;
+    while (!worker.renderMetrics().includes('jobs_total{kind="seed"')) {
+      assert(Date.now() < deadline, "the seed never finished");
+      await pause();
+    }
+    worker.stop();
+    await running;
+    const named = (name: string) =>
+      calls.filter((c) => c.path.endsWith(`/rpc/${name}`)).map((c) => c.body as Record<string, unknown>);
+    const order = calls.map((c) => c.path.split("/").pop()!);
+    return { calls, named, order, job, metrics: worker.renderMetrics() };
+  } finally {
+    clock?.restore();
+    await Deno.remove(workDir, { recursive: true });
+  }
+}
+
+const seedOutcome = (metrics: string, outcome: string) =>
+  metric(metrics, `pawtograder_handout_sync_jobs_total{kind="seed",outcome="${outcome}"}`);
+const CLAIM = { p_msg_id: SEED_MSG.msg_id, p_read_ct: SEED_MSG.read_ct };
+
+Deno.test("seed: both queues are read, and a finished seed is recorded, released and acked", async () => {
+  const { calls, named, order, job, metrics } = await runOneSeed({
+    run: () => Promise.resolve({ status: "completed", resultSha: "b".repeat(40), needsHandoutSync: true })
+  });
+  assert(calls.some((c) => (c.body as { queue_name?: string } | null)?.queue_name === "handout_sync"));
+  const [acquire] = named("acquire_repository_git_lease");
+  assertEquals(
+    [acquire.p_repository_id, acquire.p_operation, acquire.p_seed_job_id],
+    [2, "seed_repo_from_source", SEED_JOB_ID]
+  );
+  assertEquals(named("release_repository_git_lease"), [{ p_repository_id: 2, p_owner_token: acquire.p_owner_token }]);
+  assertEquals([job.status, job.result_sha, job.attempts], ["completed", "b".repeat(40), 1]);
+  // The queued sync needs the lease, so it is queued only once that is free, and before the ack that ends the job.
+  const at = (name: string) => order.indexOf(name);
+  assert(at("release_repository_git_lease") < at("enqueue_post_seed_handout_sync"));
+  assert(at("enqueue_post_seed_handout_sync") < at("seed_worker_ack"));
+  assertEquals(named("seed_worker_ack"), [CLAIM]);
+  assertNoUnclaimedCalls(calls);
+  assertEquals(seedOutcome(metrics, "completed"), 1);
+});
+
+Deno.test("seed: a busy repository requeues shortly, without a retry and without running git", async () => {
+  let ran = false;
+  const { named, metrics } = await runOneSeed({
+    retryCount: 3,
+    rpc: { acquire_repository_git_lease: () => false },
+    run: () => {
+      ran = true;
+      return Promise.reject(new Error("must not run"));
+    }
+  });
+  assertEquals(ran, false);
+  const [requeue] = named("seed_worker_requeue");
+  const delay = requeue.p_delay as number;
+  assert(delay >= 10 && delay <= 30, `delay ${delay}`);
+  assertEquals((requeue.p_message as { retry_count: number }).retry_count, 3);
+  assertEquals([named("seed_worker_ack"), named("release_repository_git_lease")], [[], []]);
+  assertEquals(seedOutcome(metrics, "lease_busy"), 1);
+});
+
+Deno.test("seed: an open circuit for the target's GitHub organization defers it before the lease", async () => {
+  const { named, metrics } = await runOneSeed({ rpc: { get_github_circuit: () => [{ state: "open" }] } });
+  assertEquals(named("get_github_circuit"), [{ p_scope: "org", p_key: "org" }]);
+  assertEquals([named("acquire_repository_git_lease"), named("seed_worker_requeue")[0].p_delay], [[], 180]);
+  assertEquals(seedOutcome(metrics, "circuit_open"), 1);
+});
+
+Deno.test("seed: the heartbeat renews the message and the lease", async () => {
+  let renewed!: () => void;
+  const twice = new Promise<void>((resolve) => (renewed = resolve));
+  const { named, metrics } = await runOneSeed({
+    rpc: {
+      renew_repository_git_lease: (_body, nth) => {
+        if (nth === 2) renewed();
+        return true;
+      }
+    },
+    run: async () => {
+      await twice;
+      return { status: "completed", resultSha: "b".repeat(40), needsHandoutSync: false };
+    }
+  });
+  const [{ p_owner_token }] = named("acquire_repository_git_lease");
+  for (const body of named("renew_repository_git_lease")) {
+    assertEquals(body, { p_repository_id: 2, p_owner_token, p_ttl_seconds: VT_SECONDS });
+  }
+  for (const body of named("seed_worker_set_vt")) assertEquals(body, { ...CLAIM, p_vt: VT_SECONDS });
+  assert(named("seed_worker_set_vt").length >= 2);
+  assertEquals(seedOutcome(metrics, "completed"), 1);
+});
+
+Deno.test("seed: losing the lease aborts the seed, which then writes nothing", async () => {
+  const { named, job, metrics } = await runOneSeed({
+    rpc: { renew_repository_git_lease: () => false },
+    run: (_input, _deps, ctx) =>
+      new Promise((_, reject) => ctx.signal!.addEventListener("abort", () => reject(ctx.signal!.reason)))
+  });
+  assertEquals(job.status, "running", "left as it was: the redelivery decides");
+  for (const name of ["seed_worker_ack", "seed_worker_requeue", "seed_worker_dead_letter"]) {
+    assertEquals(named(name), [], name);
+  }
+  assertEquals(metric(metrics, 'pawtograder_handout_sync_heartbeats_total{result="lease_lost"}'), 1);
+  assertEquals(seedOutcome(metrics, "aborted_lease_lost"), 1);
+});
+
+Deno.test("seed: collaborators that can't be confirmed stop it before a push, and it is retried", async () => {
+  const { syncCurrentRepoPermissions } = await import("../_shared/repoPermissionUsernames.ts");
+  let pushed = false;
+  const { named, job, metrics } = await runOneSeed({
+    provider: {
+      // What GitHubWrapper reports when the staff team can't be read.
+      confirmCollaborators: async () => {
+        const sync = () => Promise.resolve({ madeChanges: false, removalsSkipped: true });
+        await syncCurrentRepoPermissions({} as never, null, ["alice"], sync);
+      }
+    },
+    run: async (_input, deps) => {
+      await deps.confirmCollaborators();
+      pushed = true;
+      return { status: "completed", needsHandoutSync: false };
+    }
+  });
+  assertEquals(pushed, false);
+  assert(String(job.error).includes("collaborator removals were skipped"), String(job.error));
+  assertEquals(job.status, "pending");
+  assertEquals((named("seed_worker_requeue")[0].p_message as { retry_count: number }).retry_count, 1);
+  assertEquals(named("release_repository_git_lease").length, 1);
+  assertEquals(seedOutcome(metrics, "retry"), 1);
+});
+
+Deno.test("seed: dead-letters when retries run out, when reads run out, and on a failure that won't pass", async () => {
+  const { GitSyncTerminalError } = await import("../_shared/gitSync/errors.ts");
+  const fail =
+    (e: Error): SeedRun =>
+    () =>
+      Promise.reject(e);
+  for (const [label, options, error] of [
+    ["retries", { retryCount: 5, run: fail(new Error("GitHub is down")) }, "GitHub is down"],
+    ["reads", { readCt: 6 }, "Read 6 times without finishing"],
+    ["fatal", { run: fail(new GitSyncTerminalError("bad input", "invalid_sync_input")) }, "bad input"]
+  ] as [string, Parameters<typeof runOneSeed>[0], string][]) {
+    const { named, metrics } = await runOneSeed(options);
+    const [dead] = named("seed_worker_dead_letter");
+    assertEquals([dead.p_msg_id, dead.p_error], [SEED_MSG.msg_id, error], label);
+    assertEquals([named("seed_worker_ack"), named("seed_worker_requeue")], [[], []], label);
+    assertEquals(seedOutcome(metrics, "dead_lettered"), 1, label);
+  }
+});
+
+Deno.test("seed: a redelivery of a job that already ended is acked without a lease", async () => {
+  for (const jobStatus of ["cancelled", "target_diverged", "completed"]) {
+    const { named, metrics } = await runOneSeed({ jobStatus });
+    assertEquals([named("acquire_repository_git_lease"), named("seed_worker_ack")], [[], [CLAIM]]);
+    // A completed one may have died before it queued the handout sync.
+    assertEquals(named("enqueue_post_seed_handout_sync").length, jobStatus === "completed" ? 1 : 0);
+    assertEquals(seedOutcome(metrics, jobStatus), 1);
+  }
+});
+
+const GRADED = { trigger_submission: true, submission_dispatch_status: "not_requested" };
+
+Deno.test(
+  "seed: grading starts once the job is recorded and its lease released, then the message is acked",
+  async () => {
+    const seen: unknown[] = [];
+    const { order, metrics } = await runOneSeed({
+      job: GRADED,
+      dispatchGrading: async (client, job) => {
+        const { data } = await client.from("repository_seed_jobs").select("*").eq("id", job.id).maybeSingle();
+        seen.push(data!.status, data!.result_sha);
+        await client.rpc("seed_reserve_grading_dispatch", { p_seed_job_id: job.id });
+        return { outcome: "dispatched" };
+      }
+    });
+    assertEquals(seen, ["completed", "b".repeat(40)]);
+    const at = (name: string) => order.indexOf(name);
+    assert(at("release_repository_git_lease") < at("seed_reserve_grading_dispatch"));
+    assert(at("seed_reserve_grading_dispatch") < at("seed_worker_ack"));
+    assertEquals(seedOutcome(metrics, "completed"), 1);
+  }
+);
+
+Deno.test(
+  "seed: a message for a finished job runs the real dispatch without a lease, and a refusal is acked",
+  async () => {
+    const { named, metrics } = await runOneSeed({
+      jobStatus: "completed",
+      job: GRADED,
+      rpc: { seed_reserve_grading_dispatch: () => ({ ok: false, reason: "recipients_changed" }) }
+    });
+    assertEquals(named("seed_reserve_grading_dispatch"), [{ p_seed_job_id: SEED_JOB_ID }]);
+    assertEquals([named("acquire_repository_git_lease"), named("seed_worker_ack")], [[], [CLAIM]]);
+    assertEquals(seedOutcome(metrics, "completed"), 1);
+  }
+);
+
+Deno.test("seed: a reservation that Postgres can't make retries the message", async () => {
+  const { named } = await runOneSeed({
+    jobStatus: "completed",
+    job: GRADED,
+    rpc: { seed_reserve_grading_dispatch: failed }
+  });
+  assertEquals([named("seed_worker_requeue").length, named("seed_worker_ack").length], [1, 0]);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Open seed pull requests
+// ---------------------------------------------------------------------------------------------
+
+type SweepHooks = NonNullable<import("./main.ts").WorkerTestHooks["seedPullRequests"]>;
+
+/** Runs the worker over empty queues until `done`, with the pull request sweep every 10 ms. */
+async function sweepWith(hooks: SweepHooks, done: (calls: Call[]) => boolean, rpc: Record<string, () => unknown> = {}) {
+  const workDir = await Deno.makeTempDir({ prefix: "hsw-sweep-" });
+  const calls: Call[] = [];
+  const row = { id: SEED_JOB_ID, target_repository_id: 2, planned_tree_sha: "7".repeat(40), status: "pr_opened" };
+  const answers: Record<string, () => unknown> = {
+    list_open_seed_pull_requests_for_reconciliation: () => [
+      {
+        seed_job_id: SEED_JOB_ID,
+        target_repository_id: 2,
+        repository: "org/target",
+        pr_number: 5,
+        updated_at: "2026-12-01T00:00:00+00:00"
+      }
+    ],
+    acquire_repository_git_lease: () => true,
+    release_repository_git_lease: () => true,
+    reconcile_seed_pull_request_closed: () => ({ ok: true, status: "completed", should_enqueue_handout_sync: true }),
+    ...rpc
+  };
+  const worker = new HandoutSyncWorker(config(workDir), {
+    assertGitRuntime: STUB_GIT_RUNTIME,
+    fetch: async (input, init) => {
+      const request = new Request(input, init);
+      const text = request.method === "GET" ? "" : await request.text();
+      const path = new URL(request.url).pathname;
+      calls.push({ path: `${request.method} ${path}`, body: text ? JSON.parse(text) : null });
+      const answer = path.endsWith("/repository_seed_jobs") ? [row] : answers[path.split("/").pop()!]?.();
+      return answer instanceof Response ? answer : Response.json(answer ?? []);
+    },
+    seedPullRequests: { everyMs: 10, ...hooks }
+  });
+  try {
+    await worker.start();
+    const running = worker.run();
+    const deadline = Date.now() + 10_000;
+    while (!done(calls)) {
+      assert(Date.now() < deadline, "the sweep never got there");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const health = worker.healthy();
+    worker.stop();
+    await running;
+    return { calls, health };
+  } finally {
+    await Deno.remove(workDir, { recursive: true });
+  }
+}
+const called = (calls: Call[], name: string) => calls.filter((c) => c.path.endsWith(`/${name}`));
+const merged = {
+  number: 5,
+  state: "closed" as const,
+  merged: true,
+  mergeCommitSha: "9".repeat(40),
+  headRef: `import/split-job-${SEED_JOB_ID}`,
+  headRepoFullName: "org/target",
+  base: "main"
+};
+
+Deno.test("sweep: a merged seed pull request whose webhook was missed is recorded", async () => {
+  const { calls } = await sweepWith(
+    {
+      getPullRequest: () => Promise.resolve(merged),
+      getCommitTreeSha: () => Promise.resolve("7".repeat(40)),
+      getDefaultBranchHead: () => Promise.resolve({ branch: "main", sha: merged.mergeCommitSha }),
+      checkFirstParentAncestor: (_repository, base, head) =>
+        Promise.resolve(base === head ? "ancestor" : "not_ancestor")
+    },
+    (c) => called(c, "enqueue_post_seed_handout_sync").length > 0
+  );
+  const first = called(calls, "repository_seed_jobs")[0];
+  assert(
+    first.path.startsWith("PATCH") && "updated_at" in (first.body as object),
+    "its turn is over before it is read"
+  );
+  const [reconciled] = called(calls, "reconcile_seed_pull_request_closed").map(
+    (c) => c.body as Record<string, unknown>
+  );
+  assertEquals([reconciled.p_seed_job_id, reconciled.p_merged, reconciled.p_tree_matches], [SEED_JOB_ID, true, true]);
+});
+
+Deno.test("sweep: a failure, of GitHub or of the listing, neither stops the worker nor the next sweep", async () => {
+  let asked = 0;
+  const github = await sweepWith(
+    { getPullRequest: () => Promise.reject(new Error(`Bad Gateway ${++asked}`)) },
+    () => asked >= 2
+  );
+  assertEquals([github.health.ok, called(github.calls, "reconcile_seed_pull_request_closed")], [true, []]);
+  const listing = await sweepWith({}, (c) => called(c, "list_open_seed_pull_requests_for_reconciliation").length >= 2, {
+    list_open_seed_pull_requests_for_reconciliation: failed
+  });
+  assertEquals(listing.health.ok, true);
+});
+
+Deno.test("sweep: a request that hangs holds up neither the poll loop nor the shutdown", async () => {
+  let asked = false;
+  const { health } = await sweepWith(
+    { getPullRequest: () => ((asked = true), new Promise(() => {})) },
+    (c) => asked && called(c, "seed_worker_read").length >= 2
+  );
+  assertEquals(health.ok, true);
+});
+
+// ---------------------------------------------------------------------------------------------
+// The lease's hard deadline
+// ---------------------------------------------------------------------------------------------
+
+/** A seed that would push once a second for as long as the worker lets it. Times are the worker's. */
+function pushingSeed() {
+  const seen = { pushes: [] as number[], abortedAt: null as number | null, refusedAfterAbort: false };
+  const run: SeedRun = async (_input, _deps, ctx) => {
+    const signal = ctx.signal!;
+    signal.addEventListener("abort", () => (seen.abortedAt = Date.now()));
+    for (;;) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      try {
+        ctx.assertHeld!();
+      } catch (e) {
+        seen.refusedAfterAbort = signal.aborted;
+        throw e;
+      }
+      seen.pushes.push(Date.now());
+    }
+  };
+  return { seen, run };
+}
+
+const never = () => new Promise<never>(() => {});
+const slow = (ms: number, answer: unknown) => new Promise((resolve) => setTimeout(() => resolve(answer), ms));
+const failed = () =>
+  new Response(JSON.stringify({ code: "XX000", message: "the database is away" }), {
+    status: 500,
+    headers: { "Content-Type": "application/json" }
+  });
+
+for (const [label, renewals] of [
+  [
+    "a slow message renewal, then a lease renewal that fails",
+    { seed_worker_set_vt: () => slow(1900, true), renew_repository_git_lease: () => slow(1900, failed()) }
+  ],
+  ["both renewals hang and ignore their timeouts", { seed_worker_set_vt: never, renew_repository_git_lease: never }],
+  ["only the lease renewal hangs", { renew_repository_git_lease: never }]
+] as [string, Record<string, () => unknown>][]) {
+  Deno.test({
+    name: `seed: aborted before its lease expires, and nothing is pushed after: ${label}`,
+    // The hung requests are never answered.
+    sanitizeOps: false,
+    sanitizeResources: false,
+    fn: async () => {
+      let acquiredAt = 0;
+      const { seen, run } = pushingSeed();
+      const { named, metrics } = await runOneSeed({
+        fakeClock: true,
+        run,
+        rpc: {
+          acquire_repository_git_lease: () => {
+            acquiredAt = Date.now();
+            return true;
+          },
+          ...renewals
+        }
+      });
+      const expiresAt = acquiredAt + VT_SECONDS * 1000;
+      assert(seen.pushes.length > 0, "it was pushing while it held the lease");
+      assert(seen.abortedAt !== null && seen.abortedAt < expiresAt, `aborted at ${seen.abortedAt}, lease ${expiresAt}`);
+      assert(Math.max(...seen.pushes) < expiresAt, "no push started after the lease expired");
+      assertEquals(seen.refusedAfterAbort, true);
+      assertEquals([named("seed_worker_ack"), named("seed_worker_requeue")], [[], []]);
+      assertEquals(seedOutcome(metrics, "aborted_lease_lost"), 1);
+    }
+  });
+}
+
+Deno.test("seed: only a confirmed renewal moves the lease's deadline", async () => {
+  let acquiredAt = 0;
+  let confirmedAt = 0;
+  const { seen, run } = pushingSeed();
+  await runOneSeed({
+    fakeClock: true,
+    run,
+    rpc: {
+      acquire_repository_git_lease: () => {
+        acquiredAt = Date.now();
+        return true;
+      },
+      // The first is confirmed and the later ones fail.
+      renew_repository_git_lease: (_body, nth) => {
+        if (nth > 1) return failed();
+        confirmedAt = Date.now();
+        return true;
+      }
+    }
+  });
+  assert(confirmedAt > acquiredAt);
+  const ttl = VT_SECONDS * 1000;
+  assert(seen.abortedAt! < confirmedAt + ttl, "it ran out with the confirmed renewal, not a later failed one");
+});
+
+Deno.test({
+  name: "seed: a lost message claim aborts at once, without waiting for the lease renewal",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    let refusedAt = 0;
+    const { seen, run } = pushingSeed();
+    const { metrics } = await runOneSeed({
+      fakeClock: true,
+      run,
+      rpc: {
+        renew_repository_git_lease: never,
+        seed_worker_set_vt: () => {
+          refusedAt = Date.now();
+          return false;
+        }
+      }
+    });
+    assert(seen.abortedAt !== null && seen.abortedAt - refusedAt <= 100, `${seen.abortedAt} after ${refusedAt}`);
+    assertEquals(seedOutcome(metrics, "aborted_lost"), 1);
+  }
+});
+
+Deno.test("startup: bad Forgejo settings stop the worker, and no Forgejo account doesn't", async () => {
+  const names = [
+    "FORGEJO_URL",
+    "FORGEJO_INTERNAL_URL",
+    "FORGEJO_WORKER_USERNAME",
+    "FORGEJO_WORKER_TOKEN",
+    "FORGEJO_WORKER_USE_ADMIN",
+    "FORGEJO_ADMIN_USERNAME",
+    "FORGEJO_ADMIN_PASSWORD"
+  ];
+  const before = names.map((name) => [name, Deno.env.get(name)] as const);
+  const workDir = await Deno.makeTempDir({ prefix: "hsw-startup-" });
+  const start = (env: Record<string, string>) => {
+    for (const name of names) Deno.env.delete(name);
+    for (const [name, value] of Object.entries(env)) Deno.env.set(name, value);
+    return new HandoutSyncWorker(config(workDir), { assertGitRuntime: STUB_GIT_RUNTIME }).start();
+  };
+  const https = { FORGEJO_URL: "https://git.example.edu" };
+  const account = { FORGEJO_WORKER_USERNAME: "git", FORGEJO_WORKER_TOKEN: "token" };
+  const short = "elevenchars";
+  try {
+    await start({});
+    await start(https);
+    await start({ ...https, ...account });
+    await start({ FORGEJO_URL: "http://git.example.edu", FORGEJO_INTERNAL_URL: "http://forgejo:3000", ...account });
+    await assertRejects(() => start({ ...https, FORGEJO_WORKER_USERNAME: "git" }), Error, "FORGEJO_WORKER");
+    await assertRejects(() => start({ FORGEJO_URL: "http://git.example.edu", ...account }), Error, "FORGEJO_URL");
+    const admin = { ...https, FORGEJO_WORKER_USE_ADMIN: "true", FORGEJO_ADMIN_USERNAME: "admin" };
+    const e = await assertRejects(() => start({ ...admin, FORGEJO_ADMIN_PASSWORD: short }), Error);
+    assert(!e.message.includes(short), "the secret isn't in the error");
+  } finally {
+    for (const [name, value] of before) value === undefined ? Deno.env.delete(name) : Deno.env.set(name, value);
+    await Deno.remove(workDir, { recursive: true });
+  }
+});
+
+const SECRET = "ghs_very-secret";
+const refused = (status?: number) => () =>
+  Promise.reject(Object.assign(new Error(`Bad credentials: ${SECRET}`), { status, request: { headers: SECRET } }));
+const answers =
+  <T>(value: T) =>
+  () =>
+    Promise.resolve(value);
+
+/**
+ * What a running worker's `/readyz` answers, and what is logged while it does. `queue` answers the database requests by
+ * path. `during` runs before the answer is read.
+ */
+async function readyz(
+  providers: ConstructorParameters<typeof ProviderReadinessCache>[1],
+  queue: (path: string) => Response = () => Response.json([]),
+  {
+    loadSolutionRepos,
+    during
+  }: {
+    loadSolutionRepos?: () => Promise<never>;
+    during?: (get: (path: string) => Promise<{ status: number; body: string }>) => Promise<void>;
+  } = {}
+) {
+  const workDir = await Deno.makeTempDir({ prefix: "hsw-readyz-" });
+  const probe = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  const port = probe.addr.port;
+  probe.close();
+  const logged: string[] = [];
+  const log = console.log;
+  console.log = (...args) => void logged.push(args.join(" "));
+  try {
+    const fetchStub: typeof fetch = async (input, init) => {
+      const request = new Request(input, init);
+      await request.body?.cancel();
+      return queue(new URL(request.url).pathname);
+    };
+    const running = runWorker(
+      { ...config(workDir), metricsPort: port },
+      {
+        fetch: fetchStub,
+        assertGitRuntime: STUB_GIT_RUNTIME,
+        providers,
+        ...(loadSolutionRepos ? { gitDeps: { loadSolutionRepos } } : {})
+      }
+    );
+    const get = async (path: string) => {
+      const res = await fetch(`http://127.0.0.1:${port}${path}`);
+      return { status: res.status, body: await res.text() };
+    };
+    // Both queues have been read by then, unless a job holds the only slot.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await during?.(get);
+    const [answer, health] = [await get("/readyz"), await get("/healthz")];
+    Deno.kill(Deno.pid, "SIGTERM");
+    assertEquals(await running, 0);
+    assert(![answer.body, health.body, ...logged].some((text) => text.includes(SECRET)), "no secret gets out");
+    return { status: answer.status, body: JSON.parse(answer.body), health: health.status };
+  } finally {
+    console.log = log;
+    await Deno.remove(workDir, { recursive: true });
+  }
+}
+
+for (const [label, github, forgejo, expected] of [
+  ["both hosts accept the worker", answers("ready"), answers("ready"), { ok: true, github: "ready", forgejo: "ready" }],
+  ["there is no Forgejo", answers("ready"), answers("off"), { ok: true, github: "ready", forgejo: "off" }],
+  [
+    "the worker has no credentials",
+    answers("unconfigured"),
+    answers("unconfigured"),
+    { ok: false, github: "unconfigured", forgejo: "unconfigured" }
+  ],
+  ["GitHub refuses the key", refused(401), answers("ready"), { ok: false, github: "error", forgejo: "ready" }],
+  ["Forgejo can't be reached", answers("ready"), refused(), { ok: false, github: "ready", forgejo: "error" }]
+] as const) {
+  Deno.test({
+    name: `readyz: ${label}`,
+    sanitizeOps: false,
+    sanitizeResources: false,
+    fn: async () => {
+      const { status, body, health } = await readyz({ github, forgejo } as never);
+      const { ok, ...providers } = expected;
+      assertEquals([status, body], [ok ? 200 : 503, { ok, queue_active: true, providers }]);
+      assertEquals(health, 200, "the liveness probe doesn't depend on it");
+    }
+  });
+}
+
+for (const [which, isDown] of [
+  ["both queues", () => true],
+  ["the handout queue", (path: string) => path.endsWith("/rpc/read")],
+  ["the seed queue", (path: string) => path.endsWith("/rpc/seed_worker_read")]
+] as const) {
+  Deno.test({
+    name: `readyz: not active while ${which} can't be read`,
+    sanitizeOps: false,
+    sanitizeResources: false,
+    fn: async () => {
+      const queue = (path: string) =>
+        isDown(path) ? Response.json({ message: "down" }, { status: 500 }) : Response.json([]);
+      const { status, body } = await readyz({ github: answers("ready"), forgejo: answers("off") }, queue);
+      assertEquals([status, body.ok, body.queue_active, body.providers.github], [503, false, false, "ready"]);
+    }
+  });
+}
+
+Deno.test({
+  name: "readyz: not active while a job of the first queue holds the only slot and the second was never read",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const reads: string[] = [];
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const message = {
+      msg_id: MSG_ID,
+      read_ct: 1,
+      enqueued_at: new Date().toISOString(),
+      vt: new Date(Date.now() + VT_SECONDS * 1000).toISOString(),
+      message: {
+        method: "sync_repo_to_handout",
+        shadow: true,
+        retry_count: 0,
+        args: {
+          repository_id: 7,
+          repository_full_name: "org/student-a",
+          template_repo: "org/handout",
+          from_sha: null,
+          to_sha: "a".repeat(40),
+          synced_repo_sha: null
+        }
+      }
+    };
+    const queue = (path: string) => {
+      if (path.endsWith("/rpc/set_vt_if_claimed")) return Response.json(true);
+      if (path.endsWith("/rpc/handout_worker_ack")) return Response.json("acked");
+      if (path.endsWith("/rpc/seed_worker_read")) reads.push("seed");
+      if (path.endsWith("/rpc/read")) {
+        reads.push("handout");
+        if (reads.length === 1) return Response.json([message]);
+      }
+      return Response.json([]);
+    };
+    const { status, body } = await readyz({ github: answers("ready"), forgejo: answers("off") }, queue, {
+      loadSolutionRepos: async () => {
+        await released;
+        throw new Error("stub: plan stopped by the test");
+      },
+      during: async (get) => {
+        const held = await get("/readyz");
+        assertEquals([held.status, JSON.parse(held.body).queue_active], [503, false]);
+        assertEquals(reads, ["handout"], "the job took the only slot before the seed queue was read");
+        release();
+        const deadline = Date.now() + 10_000;
+        while ((await get("/readyz")).status !== 200) {
+          assert(Date.now() < deadline, "never became ready");
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+      }
+    });
+    assertEquals([status, body.queue_active], [200, true]);
+    assert(reads.includes("seed"));
+  }
+});
+
+Deno.test(
+  "readiness: an answer is shared and kept, a bad one for a shorter time, and a host that hangs is an error",
+  async () => {
+    const time = new FakeTime();
+    try {
+      let calls = 0;
+      let github: () => Promise<"ready"> = () => Promise.resolve("ready");
+      const checks = { github: () => (calls++, github()), forgejo: answers("off" as const) };
+      const cache = new ProviderReadinessCache(() => {}, checks);
+      await Promise.all([cache.get(), cache.get()]);
+      await time.tickAsync(59_000);
+      await cache.get();
+      assertEquals(calls, 1);
+      github = refused(500);
+      await time.tickAsync(2_000);
+      assertEquals([(await cache.get()).github, calls], ["error", 2]);
+      github = () => new Promise(() => {});
+      await time.tickAsync(11_000);
+      const hanging = cache.get();
+      await time.tickAsync(10_001);
+      assertEquals([(await hanging).github, calls], ["error", 3]);
+    } finally {
+      time.restore();
+    }
+  }
+);
+
+Deno.test("readiness: Forgejo is asked who the worker is, with the worker's own login", async () => {
+  const env = {
+    FORGEJO_URL: "https://git.example.edu",
+    FORGEJO_WORKER_USERNAME: "git-worker",
+    FORGEJO_WORKER_TOKEN: SECRET
+  };
+  const check = (values: Record<string, string>, res?: () => Response) => {
+    const asked: string[] = [];
+    const request: typeof fetch = (input, init) => {
+      asked.push(`${input} ${new Headers(init?.headers).get("Authorization")}`);
+      return Promise.resolve(res!());
+    };
+    return { asked, answer: checkForgejoWorkerLogin(undefined, { get: (name) => values[name] }, request) };
+  };
+  assertEquals(await check({}).answer, "off");
+  assertEquals(await check({ FORGEJO_URL: env.FORGEJO_URL }).answer, "unconfigured");
+  const ok = check(env, () => Response.json({ login: "Git-Worker" }));
+  assertEquals(await ok.answer, "ready");
+  assertEquals(ok.asked, [`https://git.example.edu/api/v1/user Basic ${btoa(`git-worker:${SECRET}`)}`]);
+  await assertRejects(() => check(env, () => Response.json({ login: "admin" })).answer, Error, "another account");
+  const e = await assertRejects(() => check(env, () => new Response("no", { status: 401 })).answer, Error);
+  assertEquals([(e as Error & { status: number }).status, e.message.includes(SECRET)], [401, false]);
+});
+
+Deno.test("shutdown: losing sleep timers in Promise.race are cleared when sweep finishes early", async () => {
+  const workDir = await Deno.makeTempDir({ prefix: "hsw-timer-clean-" });
+  const liveTimers = new Map<unknown, { ms?: number; stack?: string }>();
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  globalThis.setTimeout = ((cb: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    const stack = new Error().stack?.split("\n").slice(1, 5).join(" | ");
+    let id: ReturnType<typeof setTimeout>;
+    id = origSetTimeout(() => {
+      liveTimers.delete(id);
+      cb(...args);
+    }, ms);
+    liveTimers.set(id, { ms, stack });
+    return id;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+    liveTimers.delete(id);
+    return origClearTimeout(id);
+  }) as typeof clearTimeout;
+  try {
+    const worker = new HandoutSyncWorker(
+      {
+        ...config(workDir),
+        visibilityTimeoutSeconds: 30,
+        heartbeatSeconds: 5,
+        rpcTimeoutMs: 10_000,
+        shutdownGraceSeconds: 10
+      },
+      {
+        fetch: () => Promise.resolve(Response.json([])),
+        assertGitRuntime: STUB_GIT_RUNTIME,
+        seedPullRequests: { everyMs: 60_000 }
+      }
+    );
+    await worker.start();
+    const running = worker.run();
+    await new Promise((resolve) => origSetTimeout(resolve, 100));
+    worker.stop();
+    await running;
+    assertEquals([...liveTimers.values()], [], "no timers should remain active after worker.run() settles");
+  } finally {
+    for (const id of liveTimers.keys()) origClearTimeout(id as number);
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
     await Deno.remove(workDir, { recursive: true });
   }
 });

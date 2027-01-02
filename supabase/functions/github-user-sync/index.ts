@@ -10,13 +10,20 @@ import {
   UserVisibleError,
   wrapRequestHandler
 } from "../_shared/HandlerUtils.ts";
-import { sanitizeRepoNameComponent } from "../_shared/repoNames.ts";
 import type { RepoCreationStrategy } from "../_shared/repoCreationStrategy.ts";
 import {
   createRepoOptions,
+  forkUpstreamColumn,
+  markRepositoryReady,
+  recordCreatedRepo,
   resolveGroupRepoStrategy,
   resolveStudentRepoStrategy
 } from "../_shared/assignmentRepoSource.ts";
+import {
+  isReadyForPermissionSync,
+  syncLeasedGroupRepoPermissions,
+  syncLeasedIndividualRepoPermissions
+} from "../_shared/repoPermissionUsernames.ts";
 import { shouldSkipRealGithubForE2eFixture } from "../_shared/e2eGithubGuard.ts";
 import { isOrgInviteWindowKnownClosed } from "../_shared/orgInviteWindow.ts";
 import type {
@@ -336,7 +343,8 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
         // its own embed rather than from `allAssignments` — so the `archived_at` filter on that
         // query does not reach here. Without this guard, "Fix GitHub" would still manufacture a
         // fresh group repo for an assignment the instructor has retired.
-        if (assignment.archived_at || assignment.git_provider !== "github") {
+        // An archived group has no members, so its check is only a safeguard.
+        if (assignment.archived_at || group.archived_at || assignment.git_provider !== "github") {
           return;
         }
         // What to create the group's repo from, when it has none.
@@ -357,7 +365,7 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
         } else if (!assignment.template_repo?.includes("/")) {
           return;
         }
-        const repoName = `${c.classes!.slug}-${assignment.slug}-group-${sanitizeRepoNameComponent(group.name)}`;
+        const repoName = `${c.classes!.slug}-${assignment.slug}-group-${group.repo_slug}`;
         // PER-JOB SCOPE. This closure is one of four fan-outs in this function that share the single
         // request scope, and it runs concurrently over every group repo. Everything below writes
         // repo-specific data to whatever scope it is handed: the captures in this closure, the
@@ -398,7 +406,8 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
               assignment_group_id: group.id,
               assignment_id: assignment.id,
               repository: `${c.classes!.github_org}/${repoName}`,
-              synced_handout_sha: assignment.latest_template_sha
+              synced_handout_sha: assignment.latest_template_sha,
+              ...forkUpstreamColumn(strategy)
             })
             .select("id")
             .single();
@@ -426,23 +435,34 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
               repairKinds.add("group_repo_create");
               return assignment;
             }
-            const headSha = await getGitProvider().createRepo(
+            const created = await getGitProvider().createRepoWithProvenance(
               c.classes!.github_org!,
               repoName,
               strategy.sourceRepo,
               createRepoOptions(assignment, strategy),
               jobScope
             );
-            const { error: updateRepoError } = await adminSupabase
-              .from("repositories")
-              .update({
-                synced_repo_sha: headSha || null,
-                is_github_ready: true
-              })
-              .eq("id", dbRepo!.id);
-            if (updateRepoError) {
-              throw updateRepoError;
-            }
+            // Before the permission sync, which can fail: the fork's upstream must not be lost with it.
+            await recordCreatedRepo(adminSupabase, dbRepo!.id, created, strategy, {
+              synced_handout_sha: assignment.latest_template_sha
+            });
+            const { archived } = await syncLeasedGroupRepoPermissions(
+              adminSupabase,
+              group.id,
+              (usernames, lease, expectedAccountIds) =>
+                getGitProvider().syncRepoPermissions(
+                  c.classes!.github_org!,
+                  repoName,
+                  c.classes!.slug!,
+                  usernames,
+                  jobScope,
+                  { lease, expectedAccountIds }
+                ),
+              dbRepo!.id
+            );
+            // The group was archived meanwhile, so its repository isn't one to mark ready.
+            if (archived) return assignment;
+            if (!(await markRepositoryReady(adminSupabase, dbRepo!.id))) return assignment;
             repairKinds.add("group_repo_create");
           } catch (e) {
             Sentry.captureException(e, jobScope);
@@ -461,25 +481,30 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
           return assignment;
         }
 
+        // A parked repository waits for staff to fix it, and an unfinished one for the creation to finish.
+        if (!isReadyForPermissionSync(group.repositories[0])) {
+          return;
+        }
+
         try {
           jobScope?.addBreadcrumb({
             category: "github",
-            message: `Syncing permissions for ${repoName}, groupMemberUsernames: ${group.assignment_groups_members
-              .filter((m) => m.user_roles) // Needed to not barf when a student is removed from the class
-              .filter((m) => m.user_roles.users.github_username)
-              .map((m) => m.user_roles.users.github_username!)
-              .join(", ")}`,
+            message: `Syncing permissions for ${repoName}, group ${group.id}`,
             level: "info"
           });
-          const { madeChanges: madeChangesForRepo } = await getGitProvider().syncRepoPermissions(
-            c.classes!.github_org!,
-            repoName,
-            c.classes!.slug!,
-            group.assignment_groups_members
-              .filter((m) => m.user_roles) // Needed to not barf when a student is removed from the class
-              .filter((m) => m.user_roles.users.github_username)
-              .map((m) => m.user_roles.users.github_username!),
-            jobScope
+          const { madeChanges: madeChangesForRepo } = await syncLeasedGroupRepoPermissions(
+            adminSupabase,
+            group.id,
+            (usernames, lease, expectedAccountIds) =>
+              getGitProvider().syncRepoPermissions(
+                c.classes!.github_org!,
+                repoName,
+                c.classes!.slug!,
+                usernames,
+                jobScope,
+                { lease, expectedAccountIds }
+              ),
+            group.repositories[0].id
           );
           if (madeChangesForRepo) {
             madeChanges = true;
@@ -546,7 +571,8 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
           profile_id: userProfileID,
           class_id: assignment.class_id!,
           assignment_id: assignment.id,
-          repository: `${assignment.classes!.github_org}/${repoName}`
+          repository: `${assignment.classes!.github_org}/${repoName}`,
+          ...forkUpstreamColumn(strategy)
         })
         .select("id")
         .single();
@@ -577,37 +603,40 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
           repairKinds.add("individual_repo_create");
           return `e2e-skip-${repoName}`;
         }
-        const new_repo_sha = await getGitProvider().createRepo(
+        const created = await getGitProvider().createRepoWithProvenance(
           assignment.classes!.github_org!,
           repoName,
           strategy.sourceRepo,
           createRepoOptions(assignment, strategy),
           jobScope
         );
-        await getGitProvider().syncRepoPermissions(
-          assignment.classes!.github_org!,
-          repoName,
-          courseSlug!,
-          [githubUsername],
-          jobScope
+        // Before the permission sync, as for a group's repository above.
+        await recordCreatedRepo(adminSupabase, dbRepo!.id, created, strategy, {
+          synced_handout_sha: assignment.latest_template_sha
+        });
+        await syncLeasedIndividualRepoPermissions(
+          adminSupabase,
+          { profile_id: userProfileID, class_id: assignment.class_id! },
+          (usernames, lease, expectedAccountIds) =>
+            getGitProvider().syncRepoPermissions(
+              assignment.classes!.github_org!,
+              repoName,
+              courseSlug!,
+              usernames,
+              jobScope,
+              { lease, expectedAccountIds }
+            ),
+          dbRepo!.id
         );
-        const { error: readyError } = await adminSupabase
-          .from("repositories")
-          .update({
-            synced_repo_sha: new_repo_sha,
-            synced_handout_sha: assignment.latest_template_sha,
-            is_github_ready: true
-          })
-          .eq("id", dbRepo!.id);
         // The repo exists on GitHub but the row still says otherwise: a real failure, and one the
         // reconciler repairs. Throwing routes it through the same catch as a createRepo failure
         // rather than reporting a completed repair.
-        if (readyError) {
-          throw readyError;
+        if (!(await markRepositoryReady(adminSupabase, dbRepo!.id))) {
+          throw new Error(`${repoName} could not be marked ready`);
         }
         repairKinds.add("individual_repo_create");
 
-        return new_repo_sha;
+        return created.headSha;
       } catch (e) {
         Sentry.captureException(e, jobScope);
         errorMessages.push(`Error creating repo: ${repoName}`);
@@ -622,9 +651,9 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
     });
   await Promise.all(requests);
 
-  // Sync permissions for existing individual repos
+  // Sync permissions for existing individual repos, except parked and unfinished ones
   const individualRepoSyncPromises = individualReposToSync
-    .filter((repo) => repo.repository && repo.repository.includes("/"))
+    .filter((repo) => repo.repository && repo.repository.includes("/") && isReadyForPermissionSync(repo))
     .map(async (repo) => {
       // PER-JOB SCOPE, for the reason spelled out on the group-repo fan-out above: shared request
       // scope + concurrent fan-out means this closure's own captures would report another
@@ -640,12 +669,15 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
             message: `Syncing permissions for ${repo.repository}, githubUsername: ${githubUsername}`,
             level: "info"
           });
-          const { madeChanges: madeChangesForRepo } = await getGitProvider().syncRepoPermissions(
-            orgName,
-            repoName,
-            classSlug,
-            [githubUsername],
-            jobScope
+          const { madeChanges: madeChangesForRepo } = await syncLeasedIndividualRepoPermissions(
+            adminSupabase,
+            { profile_id: repo.profile_id!, class_id: repo.class_id },
+            (usernames, lease, expectedAccountIds) =>
+              getGitProvider().syncRepoPermissions(orgName, repoName, classSlug, usernames, jobScope, {
+                lease,
+                expectedAccountIds
+              }),
+            repo.id
           );
           if (madeChangesForRepo) {
             madeChanges = true;
@@ -658,9 +690,9 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
       }
     });
 
-  // Sync permissions for existing group repos
+  // Sync permissions for existing group repos, except parked and unfinished ones
   const groupRepoSyncPromises = groupReposToSync
-    .filter((repo) => repo.repository && repo.repository.includes("/"))
+    .filter((repo) => repo.repository && repo.repository.includes("/") && isReadyForPermissionSync(repo))
     .map(async (repo) => {
       // PER-JOB SCOPE, for the reason spelled out on the group-repo fan-out above: shared request
       // scope + concurrent fan-out means this closure's own captures would report another
@@ -677,21 +709,20 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
           .find((gm) => gm.assignment_groups.repositories.some((r) => r.id === repo.id));
 
         if (classSlug && groupMembership) {
-          const groupMemberUsernames = groupMembership.assignment_groups.assignment_groups_members
-            .filter((m) => m.user_roles && m.user_roles.users.github_username)
-            .map((m) => m.user_roles.users.github_username!);
-
           jobScope?.addBreadcrumb({
             category: "github",
-            message: `Syncing permissions for ${repo.repository}, groupMemberUsernames: ${groupMemberUsernames.join(", ")}`,
+            message: `Syncing permissions for ${repo.repository}, group ${groupMembership.assignment_groups.id}`,
             level: "info"
           });
-          const { madeChanges: madeChangesForRepo } = await getGitProvider().syncRepoPermissions(
-            orgName,
-            repoName,
-            classSlug,
-            groupMemberUsernames,
-            jobScope
+          const { madeChanges: madeChangesForRepo } = await syncLeasedGroupRepoPermissions(
+            adminSupabase,
+            groupMembership.assignment_groups.id,
+            (usernames, lease, expectedAccountIds) =>
+              getGitProvider().syncRepoPermissions(orgName, repoName, classSlug, usernames, jobScope, {
+                lease,
+                expectedAccountIds
+              }),
+            repo.id
           );
           if (madeChangesForRepo) {
             madeChanges = true;

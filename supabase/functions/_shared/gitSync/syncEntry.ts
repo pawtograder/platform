@@ -5,7 +5,7 @@
  * The handler calls this instead of the REST function when the message came off the
  * `handout_sync` queue, and branches on the result exactly as it does today. Everything that
  * reaches the repository's content is git (`engine.ts`). What is left over REST is metadata: two
- * repo-size reads, the branch-safety compare, the pull request lookup, creation and merge, and the
+ * repo-size reads, the branch-safety and history compares, the pull request lookup, creation and merge, and the
  * App's bot account. Every one of those goes to the student repo with the student token, except
  * the template's size read, which uses the template token.
  *
@@ -19,7 +19,7 @@
  *    that can write. Read each repo's size with its own token (§8.4), the template's before the
  *    student token exists. An abbreviated `F` is resolved to its full id with the template token.
  * 4. Plan. Before pushing, return early if a PR on the branch was already merged at this commit,
- *    or if main already holds the handout's content at every path the update touches. Otherwise
+ *    or if the default branch already holds the handout's content at every path the update touches. Otherwise
  *    push with a compare-and-swap (§5.8). When nothing survived, first reconcile a sync branch an
  *    earlier attempt left (§5.6). The job directory is gone before step 5.
  * 5. Find or open the pull request and merge it (§5.9). Only this step runs under the per-org
@@ -34,6 +34,7 @@
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import type { Octokit } from "npm:octokit";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
+import { isFirstParentAncestor } from "../firstParentLineage.ts";
 import {
   getSyncLimiter,
   renderSyncPullRequestBody,
@@ -46,7 +47,7 @@ import {
 import * as github from "../GitHubWrapper.ts";
 import type { Database } from "../SupabaseTypes.d.ts";
 import {
-  isOurSyncCommit,
+  describeForeignCommits,
   isSyncBranchSafeToReset,
   resolveAutoMerge,
   type SyncBranchCommit
@@ -64,7 +65,7 @@ import {
 import { type GitFailureKind, GitSyncError, GitSyncRetryableError, GitSyncTerminalError } from "./errors.ts";
 import type { GitIdentity, GitLogger, RemoteConfig } from "./runGit.ts";
 import { TemplateCache } from "./templateCache.ts";
-import { syncBranchFor, validateRepoFullName, validateSha } from "./validate.ts";
+import { syncBranchFor, validateBranchName, validateRepoFullName, validateSha } from "./validate.ts";
 
 /** The queue whose messages take the git path. Every other queue takes the REST path. */
 export const HANDOUT_SYNC_QUEUE = "handout_sync";
@@ -102,6 +103,11 @@ export interface SyncRepositoryToHandoutGitParams {
   templateRepo: string;
   fromSha: string | null;
   toSha: string;
+  /**
+   * Whether the repository is known to hold all of `fromSha` (`syncStart`). Unless it is, delivering the changes since
+   * `fromSha` doesn't show that the repository holds all of `toSha`, and only a comparison of the whole trees does.
+   */
+  fromVerifiedHandout?: boolean;
   syncedRepoSha: string | null;
   adminSupabase: SupabaseClient<Database>;
   autoMerge?: boolean;
@@ -307,6 +313,8 @@ interface Pushed {
   kind: "pushed";
   plan: Pick<CommitPlan, "branch" | "commit" | "unresolved">;
   analysis: SyncAnalysis;
+  /** Whether the commit, once it is in the default branch, brings the whole handout. */
+  isWhole: boolean;
 }
 
 export async function syncRepositoryToHandoutGit(
@@ -318,6 +326,7 @@ export async function syncRepositoryToHandoutGit(
     templateRepo,
     fromSha,
     toSha,
+    fromVerifiedHandout = false,
     syncedRepoSha,
     autoMerge = true,
     waitBeforeMerge = 2000,
@@ -347,7 +356,7 @@ export async function syncRepositoryToHandoutGit(
   scope?.setTag("sync_engine", "git");
 
   try {
-    const { repo, template, org, octokit, ctx, resolvedFromSha } = await prepareGitJob(
+    const { repo, template, org, octokit, ctx, resolvedFromSha, defaultBranch, appSlug } = await prepareGitJob(
       params,
       SYNC_TOKEN_PERMISSIONS,
       deps,
@@ -360,21 +369,64 @@ export async function syncRepositoryToHandoutGit(
         fromSha: resolvedFromSha,
         toSha,
         syncedRepoSha,
-        repoFullName: repo
+        repoFullName: repo,
+        defaultBranch
       });
       for (const [tag, value] of Object.entries(plan.analysis.tags)) scope?.setTag(tag, value);
       scope?.setTag("baseline_sha", plan.analysis.baselineSha);
-      if (plan.kind === "no_changes") return { success: true, no_changes: true };
+      const { baselineSha, mainSha } = plan.analysis;
+      /**
+       * Whether the default branch at `head`, or before the merge `head`, was at the baseline itself. Asked of GitHub,
+       * because the job fetches the branch at depth 1 and can't see its history. Only first parents count: a merge of a
+       * sync's commit, this sync's or an earlier one's, brings the baseline along without its files.
+       */
+      const isBaselineIn = (head: string) => isFirstParentAncestor(octokit, repo, baselineSha, head, scope);
+      /**
+       * Whether the default branch at `head` holds all of `toSha`, now or once this sync's commit is merged. `treeish` is
+       * its head, the baseline, or the tree built on the baseline. `isEveryChangeIn` is false when a change can be
+       * missing from it.
+       *
+       * What the repository held of `fromSha` came with `syncedRepoSha`, so it counts only where the branch was at that
+       * commit: another branch can have become the default one since. Otherwise only the whole trees are proof.
+       * Even a whole tree is none when it is built on a baseline outside the default branch: a file it has from there
+       * can be one that the default branch deleted, and the merge doesn't bring that back.
+       */
+      const isWhole = async (treeish: string, isEveryChangeIn: boolean, head = mainSha): Promise<boolean> => {
+        const isFromSyncedCommit = plan.analysis.input.syncedRepoSha === baselineSha;
+        if (fromVerifiedHandout && isEveryChangeIn && isFromSyncedCommit && (await isBaselineIn(head))) return true;
+        if (!(await job.holdsWholeHandout(plan.analysis, treeish))) return false;
+        return treeish === head || (await isBaselineIn(head));
+      };
+      /** `isWhole` once `merge` brought the sync's commit into the default branch, or by what the merge left there. */
+      const isWholeAtMerge = async (
+        treeish: string,
+        isEveryChangeIn: boolean,
+        merge: string | null
+      ): Promise<boolean> =>
+        merge !== null &&
+        ((await isWhole(treeish, isEveryChangeIn, merge)) || (await job.commitHoldsWholeHandout(plan.analysis, merge)));
+      if (plan.kind === "no_changes") {
+        // Nothing to write, but the default branch needn't be the one that the last sync delivered to. The head goes with
+        // the claim, so that the recorded commit is one of the branch that was verified.
+        return (await isWhole(mainSha, true))
+          ? { success: true, no_changes: true, repo_head_sha: mainSha, ...verifiedDelivery(toSha, true) }
+          : { success: true, no_changes: true };
+      }
+      const areModesDelivered = plan.undeliveredModes.length === 0;
       if (plan.kind === "nothing_survived") {
         const unresolvedPaths = plan.unresolved.map((f) => f.path);
         // An earlier attempt at this revision may have pushed the sync branch, and opened or even
-        // merged a PR from it, before the student's main moved on (§5.6, §6.1).
+        // merged a PR from it, before the student's default branch moved on (§5.6, §6.1).
         const reconciled = await reconcileEarlierSyncBranch({
           job,
           octokit,
           repo,
+          appSlug,
           analysis: plan.analysis,
           unresolvedPaths,
+          // Nothing had to be written, so the baseline is as whole as the earlier attempt's merge.
+          isWholeAtMerge: async (merge) =>
+            unresolvedPaths.length === 0 && (await isWholeAtMerge(baselineSha, areModesDelivered, merge)),
           // A write, so under the same limiters as the PR calls of step 5. No git runs inside.
           closePullRequest: (prNumber) =>
             deps
@@ -383,28 +435,41 @@ export async function syncRepositoryToHandoutGit(
           scope
         });
         if (reconciled) return reconciled;
-        return await blockedByStudentChanges(job, plan.analysis, unresolvedPaths, scope);
+        return await blockedByStudentChanges(
+          job,
+          plan.analysis,
+          unresolvedPaths,
+          (treeish) => isWhole(treeish, areModesDelivered),
+          scope
+        );
       }
       scope?.setTag("sync_commit", plan.commit);
 
       // A crash-after-merge retry rebuilds the same commit. Report the merge before pushing:
       // pushing first would recreate a branch GitHub auto-deleted on merge (§5.9).
-      const mergedOurs = await findMergedSyncPullRequest(octokit, repo, plan.branch, plan.commit);
+      const mergedOurs = await findMergedSyncPullRequest(octokit, plan.analysis, plan.branch, plan.commit, scope);
       if (mergedOurs) {
+        // The tree built on the baseline is no proof of the merge by itself: the merge keeps what the branch had deleted.
+        const isWholeMerge =
+          plan.unresolved.length === 0 &&
+          (await isWholeAtMerge(plan.tree, areModesDelivered, mergedOurs.merge_commit_sha));
         return mergedResult(
           mergedOurs,
           repo,
           plan.commit,
+          defaultBranch,
+          toSha,
           scope,
-          plan.unresolved.map((f) => f.path)
+          plan.unresolved.map((f) => f.path),
+          isWholeMerge
         );
       }
 
       // REST's `isRepoAlreadyInSync`: someone already brought every path this update touches to
-      // the handout's content at the head of main. Opening a PR would merge an empty diff, so this
-      // is an ordinary no_changes, with the head the decision was read from. The paths left to
-      // the student count too: recording the revision as delivered while one of them still
-      // differs would lose the only record that it was not.
+      // the handout's content, mode included, at the head of the default branch. Opening a PR
+      // would merge an empty diff, so this is an ordinary no_changes, with the head the decision
+      // was read from. The paths left to the student count too: recording the revision as
+      // delivered while one of them still differs would lose the only record that it was not.
       const touched = [...plan.changedFiles, ...plan.unresolved.map((f) => f.path)];
       const current = await job.classifyPathsAgainstHead(plan.analysis, touched);
       if (current.stillDiffering.size === 0) {
@@ -414,16 +479,33 @@ export async function syncRepositoryToHandoutGit(
           category: "sync",
           level: "info"
         });
-        return { success: true, no_changes: true, repo_head_sha: current.headSha };
+        return {
+          success: true,
+          no_changes: true,
+          repo_head_sha: current.headSha,
+          ...verifiedDelivery(toSha, await isWhole(current.headSha, true))
+        };
       }
 
+      const isWholePlan = plan.unresolved.length === 0 && (await isWhole(plan.tree, areModesDelivered));
       const pushed = await job.push(plan, {
-        confirmResetSafe: ({ head, base }) => confirmResetSafe(octokit, repo, plan.branch, base, head, scope)
+        confirmResetSafe: ({ head, base }) => confirmResetSafe(octokit, repo, plan.branch, base, head, appSlug, scope)
       });
       scope?.setTag("sync_branch_pushed", String(pushed.pushed));
-      return { kind: "pushed", plan, analysis: plan.analysis };
+      return { kind: "pushed", plan, analysis: plan.analysis, isWhole: isWholePlan };
     });
-    if (!("kind" in outcome)) return outcome;
+    if (!("kind" in outcome)) {
+      if (outcome.merged || outcome.no_changes) {
+        await assertStillInDefaultBranch(
+          octokit,
+          repo,
+          defaultBranch,
+          outcome.repo_head_sha ?? outcome.merge_sha,
+          scope
+        );
+      }
+      return outcome;
+    }
 
     // 5. The pull request, under both limiters and nothing else. Not once the job is aborted: the
     // pushed branch is harmless on its own, and a PR or merge after the worker gave up on the job
@@ -446,6 +528,17 @@ export async function syncRepositoryToHandoutGit(
         })
       )
     );
+    // The one check for every way of delivering: a merge now or earlier, and an update that is in the branch already
+    // (`confirmInDefaultBranch`). Before the cleanup, because a failed sync keeps its branch.
+    if (delivered.result.merged || delivered.result.no_changes) {
+      await assertStillInDefaultBranch(
+        octokit,
+        repo,
+        defaultBranch,
+        delivered.result.repo_head_sha ?? delivered.result.merge_sha,
+        scope
+      );
+    }
     // The branch cleanup is a git push, so it runs after the limiters are released, in a job of
     // its own: the delete moves no objects, and the lease is what keeps a student's commit safe.
     // Skipped once the job is aborted: the result is already decided, the worker has stopped
@@ -477,6 +570,10 @@ export async function syncRepositoryToHandoutGit(
     };
   }
 }
+
+/** The claim that the repository holds all of `toSha`, or nothing. */
+const verifiedDelivery = (toSha: string, isWhole: boolean) =>
+  isWhole ? { verified_delivered_handout_sha: toSha } : {};
 
 /**
  * Retryable engine failures that say nothing about GitHub's health, so they must not reach the
@@ -539,16 +636,21 @@ async function abortableSleep(
 }
 
 /**
- * The job's octokit, refusing every request once the job's signal has fired: the worker aborts a
- * job when it gives up on it (deadline, lost message, shutdown), and from then on the job must not
- * write to GitHub, the same way its database client is fenced. A request already in flight
- * finishes.
+ * The job's octokit, bound to the job's signal: the worker aborts a job when it gives up on it
+ * (deadline, lost message, shutdown, lost repository lease), and from then on the job must not write
+ * to GitHub, the same way its database client is fenced. No request starts after the abort, one in
+ * flight is aborted, and one that finished anyway is not reported as done.
  */
 function abortableOctokit(octokit: GitSyncOctokit, signal: AbortSignal | undefined): GitSyncOctokit {
   if (!signal) return octokit;
-  const request = ((route: string, params?: Record<string, unknown>) => {
-    if (signal.aborted) return Promise.reject(abortError(signal, `before ${route}`));
-    return octokit.request(route as never, params as never);
+  const request = (async (route: string, params?: Record<string, unknown> & { request?: object }) => {
+    throwIfAborted(signal, `before ${route}`);
+    try {
+      return await octokit.request(route as never, { ...params, request: { ...params?.request, signal } } as never);
+    } finally {
+      // Also when the request failed: an aborted one fails with an error that looks like GitHub's.
+      throwIfAborted(signal, `during ${route}`);
+    }
   }) as unknown as GitSyncOctokit["request"];
   return { request };
 }
@@ -560,6 +662,10 @@ interface PreparedGitJob {
   org: string;
   octokit: GitSyncOctokit;
   ctx: SyncJobContext;
+  /** The student repo's default branch, which the update has to reach. */
+  defaultBranch: string;
+  /** The GitHub App's slug, whose bot account writes the sync's commits. */
+  appSlug: string;
   /** `fromSha`, expanded to the full id when it arrived abbreviated (see `resolveAbbreviatedHandoutSha`). */
   resolvedFromSha: string | null;
 }
@@ -648,8 +754,16 @@ async function prepareGitJob(
   const { token } = await deps.getScopedToken(org, [repoName], studentPermissions, scope);
   throwIfAborted(signal, "after the student token mint");
   const octokit = abortableOctokit(deps.octokitForToken(token, scope), signal);
-  await assertRepoWithinSizeLimit(octokit, repo, runtime.maxRepoKib, scope);
-  const identity = await resolveBotIdentity(octokit, deps, scope);
+  const { default_branch: defaultBranch } = await assertRepoWithinSizeLimit(octokit, repo, runtime.maxRepoKib, scope);
+  // A guess such as `main` could name a branch that isn't the default one, and the update would count as delivered there.
+  if (!defaultBranch) {
+    throw new GitSyncTerminalError(`GitHub names no default branch for ${repo}`, "student_repo_has_no_main");
+  }
+  validateBranchName(defaultBranch, "default branch");
+  scope?.setTag("default_branch", defaultBranch);
+  const appSlug = await deps.appSlug(scope);
+  if (!appSlug) throw new Error("Cannot resolve the GitHub App's slug (GITHUB_APP_SLUG or GET /app)");
+  const identity = await resolveBotIdentity(octokit, appSlug);
 
   const ctx: SyncJobContext = {
     jobId: jobIdFor(jobId),
@@ -664,7 +778,7 @@ async function prepareGitJob(
     identity,
     ...deps.engineContext
   };
-  return { repo, template, org, octokit, ctx, resolvedFromSha };
+  return { repo, template, org, octokit, ctx, resolvedFromSha, defaultBranch, appSlug };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -710,14 +824,14 @@ export async function planRepositoryToHandoutGit(
   scope?.setTag("sync_operation", "shadow_plan");
   scope?.setTag("sync_engine", "git");
   try {
-    const { repo, template, ctx, resolvedFromSha } = await prepareGitJob(
+    const { repo, template, ctx, resolvedFromSha, defaultBranch } = await prepareGitJob(
       params,
       SHADOW_STUDENT_TOKEN_PERMISSIONS,
       deps,
       scope
     );
     const plan = await planHandoutSync(
-      { templateRepo: template, fromSha: resolvedFromSha, toSha, syncedRepoSha, repoFullName: repo },
+      { templateRepo: template, fromSha: resolvedFromSha, toSha, syncedRepoSha, repoFullName: repo, defaultBranch },
       ctx
     );
     const unresolved = (plan.kind === "no_changes" ? [] : plan.unresolved).map((f) => ({
@@ -833,13 +947,13 @@ async function resolveAbbreviatedHandoutSha(
   return full;
 }
 
-/** §8.4: GitHub's `size` (KiB, roughly the packed size) against the ceiling, before any fetch. */
+/** §8.4: GitHub's `size` (KiB, roughly the packed size) against the ceiling, before any fetch. Returns the metadata. */
 async function assertRepoWithinSizeLimit(
   octokit: GitSyncOctokit,
   fullName: string,
   maxKib: number,
   scope?: Sentry.Scope
-): Promise<void> {
+): Promise<{ default_branch?: string }> {
   const [owner, repo] = fullName.split("/");
   const { data } = await octokit.request("GET /repos/{owner}/{repo}", { owner, repo });
   const size = typeof data.size === "number" ? data.size : 0;
@@ -852,24 +966,19 @@ async function assertRepoWithinSizeLimit(
       "repo_too_large"
     );
   }
+  return data;
 }
 
 let botIdentity: Promise<GitIdentity> | undefined;
 
 /**
  * The App's bot account as a commit identity: `<slug>[bot]` and its noreply address keyed on the
- * account id, which is what makes GitHub attribute the commit to the bot (type "Bot"), as
+ * account id, which is what makes GitHub attribute the commit to the bot, as
  * `isOurSyncCommit` requires. Resolved once per process; a failure is not cached.
  */
-async function resolveBotIdentity(
-  octokit: GitSyncOctokit,
-  deps: Pick<GitSyncDeps, "appSlug">,
-  scope?: Sentry.Scope
-): Promise<GitIdentity> {
+async function resolveBotIdentity(octokit: GitSyncOctokit, appSlug: string): Promise<GitIdentity> {
   botIdentity ??= (async () => {
-    const slug = await deps.appSlug(scope);
-    if (!slug) throw new Error("Cannot resolve the GitHub App's slug (GITHUB_APP_SLUG or GET /app)");
-    const login = `${slug}[bot]`;
+    const login = `${appSlug}[bot]`;
     const { data } = await octokit.request("GET /users/{username}", { username: login });
     return { name: login, email: `${data.id}+${login}@users.noreply.github.com` };
   })();
@@ -893,7 +1002,8 @@ export function resetBotIdentityForTesting(): void {
 /**
  * The REST branch-safety check for exactly `head`, the sha `ls-remote` read. Never re-reads the
  * branch: see `PushOptions.confirmResetSafe` for the lost student commit a fresh read can cause.
- * Same verdicts as `assertSyncBranchSafeToReset`, including treating a truncated compare as unsafe.
+ * Same verdicts as `assertSyncBranchSafeToReset`, including treating a truncated compare as unsafe. Only commits of the
+ * App `appSlug` are ours, so without a slug no commit is.
  */
 export async function confirmResetSafe(
   octokit: GitSyncOctokit,
@@ -901,6 +1011,7 @@ export async function confirmResetSafe(
   branchName: string,
   base: string,
   head: string,
+  appSlug: string | undefined,
   scope?: Sentry.Scope
 ): Promise<string> {
   const [owner, repo] = repoFullName.split("/");
@@ -920,33 +1031,28 @@ export async function confirmResetSafe(
   }
   const commits: SyncBranchCommit[] = (comparison.commits ?? []).map((c) => ({
     subject: (c.commit?.message ?? "").split("\n")[0],
+    authorLogin: c.author?.login,
     authorType: c.author?.type,
     committerLogin: c.committer?.login,
     committerType: c.committer?.type,
     verified: c.commit?.verification?.verified
   }));
-  if (isSyncBranchSafeToReset(commits)) return head;
-  const foreign = commits
-    .filter((commit) => !isOurSyncCommit(commit))
-    .map(
-      (commit) =>
-        `${commit.subject} (author type: ${commit.authorType ?? "unattributed"}, ` +
-        `committer: ${commit.committerLogin ?? "unattributed"} [${commit.committerType ?? "unattributed"}], ` +
-        `verified: ${commit.verified === true})`
-    );
+  if (isSyncBranchSafeToReset(commits, appSlug)) return head;
+  const foreign = describeForeignCommits(commits, appSlug);
   scope?.setTag("sync_branch_foreign_commits", String(foreign.length));
   throw new SyncBranchNotOursError(repoFullName, branchName, foreign);
 }
 
 /**
  * `blockedByStudentChanges` from the REST path, with its `findStudentModifiedFiles(head, H, …)`
- * answered from the `main` this job fetched (§6.3). The same two outcomes: `no_changes` with the
+ * answered from the default branch this job fetched (§6.3). The same two outcomes: `no_changes` with the
  * head the decision was read from, or blocked with the paths that still differ.
  */
 async function blockedByStudentChanges(
   job: SyncJob,
   analysis: SyncAnalysis,
   unresolvedPaths: string[],
+  isWhole: (treeish: string) => Promise<boolean>,
   scope?: Sentry.Scope
 ): Promise<SyncResult> {
   const { repoFullName, toSha } = analysis.input;
@@ -960,7 +1066,12 @@ async function blockedByStudentChanges(
       category: "sync",
       level: "info"
     });
-    return { success: true, no_changes: true, repo_head_sha: headSha };
+    return {
+      success: true,
+      no_changes: true,
+      repo_head_sha: headSha,
+      ...verifiedDelivery(toSha, await isWhole(headSha))
+    };
   }
   const blockingPaths = Array.from(stillDiffering.keys());
   scope?.setTag("sync_blocked_by_student_changes", "true");
@@ -990,7 +1101,7 @@ interface SyncPullRequest {
   merged_at: string | null;
   merge_commit_sha: string | null;
   head: { sha: string };
-  base?: { ref?: string };
+  base: { ref: string };
 }
 
 /** Page size of the sync PR lookup, GitHub's maximum. */
@@ -999,16 +1110,17 @@ export const SYNC_PULLS_PER_PAGE = 100;
 export const SYNC_PULLS_MAX_PAGES = 10;
 
 /**
- * Every pull request, open or closed, from `branchName` into `main` in the student's repo, newest
- * first, across every page. Unlike `findExistingSyncPR`, a failed read throws: going on to create a
+ * Every pull request, open or closed, from `branchName` into `defaultBranch` in the student's repo, newest
+ * first, across every page. A failed read throws, unlike on the REST path: going on to create a
  * PR without knowing whether one was already merged is the crash-after-merge case §5.9 exists to
- * fix. A PR into any other base delivers nothing to `main`, so it is never reused or reported as a
- * merge. Exported for tests.
+ * fix. A PR into any other base delivers nothing to the default branch, so it is never reused or reported
+ * as a merge. Exported for tests.
  */
 export async function listSyncPullRequests(
   octokit: GitSyncOctokit,
   repoFullName: string,
-  branchName: string
+  branchName: string,
+  defaultBranch: string
 ): Promise<SyncPullRequest[]> {
   const [owner, repo] = repoFullName.split("/");
   const all: SyncPullRequest[] = [];
@@ -1017,14 +1129,14 @@ export async function listSyncPullRequests(
       owner,
       repo,
       head: `${owner}:${branchName}`,
-      base: "main",
+      base: defaultBranch,
       state: "all",
       per_page: SYNC_PULLS_PER_PAGE,
       page
     });
     const rows = data as SyncPullRequest[];
     // GitHub already filters on `base`; the check guards against an answer that did not.
-    all.push(...rows.filter((pr) => pr.base?.ref === undefined || pr.base.ref === "main"));
+    all.push(...rows.filter((pr) => pr.base?.ref === defaultBranch));
     if (rows.length < SYNC_PULLS_PER_PAGE) return all;
   }
   console.warn(
@@ -1042,27 +1154,68 @@ function isMergedAt(pr: SyncPullRequest, commit: string): boolean {
   return pr.merged_at !== null && pr.head.sha === commit;
 }
 
-/** The PR on `branchName` that was merged at `commit`, if any. */
+/**
+ * The first of `pulls` that was merged and whose merge the default branch still has. Somebody can have reset that branch
+ * since: such a merge delivered nothing, and the sync goes on as if it hadn't happened.
+ *
+ * It can only go on while the branch is still at the commit that the job fetched. When the reset came after the fetch,
+ * that commit can be the discarded merge itself, and every later check of it would find the update there. So this throws
+ * a retryable error then, as it does when the default branch is another one now. The next attempt fetches again.
+ */
+async function findMergeInDefaultBranch(
+  octokit: GitSyncOctokit,
+  analysis: SyncAnalysis,
+  pulls: readonly SyncPullRequest[],
+  scope?: Sentry.Scope
+): Promise<SyncPullRequest | undefined> {
+  const { repoFullName, defaultBranch } = analysis.input;
+  const merged = pulls.filter((pr) => pr.merged_at !== null);
+  if (merged.length === 0) return undefined;
+  // Read after the pull requests were, so that it has every merge they report.
+  const head = await readDefaultBranchHead(octokit, repoFullName, defaultBranch, scope);
+  for (const pr of merged) {
+    if (await isFirstParentAncestor(octokit, repoFullName, pr.merge_commit_sha, head, scope)) return pr;
+  }
+  scope?.setTag("sync_pr_merge_discarded", "true");
+  if (head !== analysis.mainSha) {
+    throw new GitSyncRetryableError(
+      `The merge of sync PR #${merged[0].number} is no longer in ${defaultBranch} of ${repoFullName}, which moved from ` +
+        `${analysis.mainSha.substring(0, 7)} to ${head.substring(0, 7)} during the sync`,
+      "branch_moved_before_pr"
+    );
+  }
+  return undefined;
+}
+
+/** The PR on `branchName` that was merged at `commit` into what is still the default branch's history, if any. */
 async function findMergedSyncPullRequest(
   octokit: GitSyncOctokit,
-  repoFullName: string,
+  analysis: SyncAnalysis,
   branchName: string,
-  commit: string
+  commit: string,
+  scope?: Sentry.Scope
 ): Promise<SyncPullRequest | undefined> {
-  return (await listSyncPullRequests(octokit, repoFullName, branchName)).find((pr) => isMergedAt(pr, commit));
+  const { repoFullName, defaultBranch } = analysis.input;
+  const pulls = await listSyncPullRequests(octokit, repoFullName, branchName, defaultBranch);
+  const ours = pulls.filter((pr) => isMergedAt(pr, commit));
+  return await findMergeInDefaultBranch(octokit, analysis, ours, scope);
 }
 
 /**
  * The result for a PR already merged at this job's commit: a retry of a job that merged and died
  * before the row was written. It carries `merge_sha` so the handler moves both halves of the
- * baseline pair, and the paths left to the student, which a partial sync's merge did not deliver.
+ * baseline pair, its head, which tells it from a pull request that was only found by name, and the paths left to the
+ * student, which a partial sync's merge did not deliver.
  */
 function mergedResult(
   pr: SyncPullRequest,
   repo: string,
   commit: string,
+  defaultBranch: string,
+  toSha: string,
   scope: Sentry.Scope | undefined,
-  unresolvedPaths: readonly string[]
+  unresolvedPaths: readonly string[],
+  isWhole: boolean
 ): SyncResult {
   scope?.addBreadcrumb({
     message: `Found already-merged PR #${pr.number} for ${repo} at ${commit.substring(0, 7)}`,
@@ -1075,8 +1228,11 @@ function mergedResult(
     pr_url: pr.html_url,
     merged: true,
     merge_sha: pr.merge_commit_sha || undefined,
+    pr_head_sha: commit,
+    base_branch: defaultBranch,
+    ...(isWhole ? { verifiable_delivery: true } : {}),
     // As in every other result: present only when something was left to the student.
-    ...(unresolvedPaths.length > 0 ? { unresolved_paths: [...unresolvedPaths] } : {})
+    ...(unresolvedPaths.length > 0 ? { unresolved_paths: [...unresolvedPaths] } : verifiedDelivery(toSha, isWhole))
   };
 }
 
@@ -1096,12 +1252,13 @@ async function closePullRequest(octokit: GitSyncOctokit, repoFullName: string, p
  * attempt at this revision left on `sync-to-${H:0:7}`, read as `X` with ls-remote.
  *
  * - No branch: GitHub deletes a sync branch when its PR merges, so look for that merge. The newest
- *   PR from the branch into `main` that was merged is reported with `mergedResult` if its head
+ *   PR from the branch into the default branch that was merged is reported with `mergedResult` if its head
  *   passes the §5.8 ownership check against the baseline. A head holding someone else's commits,
  *   or one GitHub can no longer compare, is left alone and the job goes on to the blocked recheck.
+ *   A merge that the default branch no longer has doesn't count, here or below (`findMergeInDefaultBranch`).
  * - `X` fails the §5.8 ownership check against the baseline: it holds someone else's commits.
  *   The branch and any PR on it stay exactly as they are.
- * - `X` is ours and a PR from it into `main` was merged at `X`: the earlier attempt delivered the
+ * - `X` is ours and a PR from it into the default branch was merged at `X`: the earlier attempt delivered the
  *   update and died before the row was written, so this is `mergedResult`, not blocked.
  * - `X` is ours and nothing merged it: the branch is deleted under a lease on `X`, and an open PR
  *   at `X` is closed once the delete succeeded. A rejected lease means someone pushed onto the
@@ -1113,19 +1270,34 @@ async function reconcileEarlierSyncBranch(args: {
   job: SyncJob;
   octokit: GitSyncOctokit;
   repo: string;
+  appSlug: string;
   analysis: SyncAnalysis;
   unresolvedPaths: readonly string[];
+  /** Whether a merge of the earlier attempt's commit left the whole handout in the default branch. */
+  isWholeAtMerge: (merge: string | null) => Promise<boolean>;
   closePullRequest: (prNumber: number) => Promise<void>;
   scope?: Sentry.Scope;
 }): Promise<SyncResult | undefined> {
-  const { job, octokit, repo, analysis, unresolvedPaths, scope } = args;
+  const { job, octokit, repo, appSlug, analysis, unresolvedPaths, isWholeAtMerge, scope } = args;
   const branch = syncBranchFor(analysis.input.toSha);
+  const { defaultBranch } = analysis.input;
   const head = await job.readSyncBranch(repo, branch);
-  if (head === null) return await findMergedDeletedSyncBranch(octokit, repo, branch, analysis, unresolvedPaths, scope);
+  if (head === null) {
+    return await findMergedDeletedSyncBranch(
+      octokit,
+      repo,
+      branch,
+      appSlug,
+      analysis,
+      unresolvedPaths,
+      isWholeAtMerge,
+      scope
+    );
+  }
   // At the baseline the branch carries no commit at all, so there is nothing to inspect.
   if (head !== analysis.baselineSha) {
     try {
-      await confirmResetSafe(octokit, repo, branch, analysis.baselineSha, head, scope);
+      await confirmResetSafe(octokit, repo, branch, analysis.baselineSha, head, appSlug, scope);
     } catch (error) {
       if (!(error instanceof SyncBranchNotOursError)) throw error;
       scope?.setTag("earlier_sync_branch_foreign", "true");
@@ -1137,9 +1309,13 @@ async function reconcileEarlierSyncBranch(args: {
       return undefined;
     }
   }
-  const pulls = await listSyncPullRequests(octokit, repo, branch);
-  const merged = pulls.find((pr) => isMergedAt(pr, head));
-  if (merged) return mergedResult(merged, repo, head, scope, unresolvedPaths);
+  const pulls = await listSyncPullRequests(octokit, repo, branch, defaultBranch);
+  const mergedAtHead = pulls.filter((pr) => isMergedAt(pr, head));
+  const merged = await findMergeInDefaultBranch(octokit, analysis, mergedAtHead, scope);
+  if (merged) {
+    const isWhole = await isWholeAtMerge(merged.merge_commit_sha);
+    return mergedResult(merged, repo, head, defaultBranch, analysis.input.toSha, scope, unresolvedPaths, isWhole);
+  }
 
   // Delete first: if the lease is rejected, the PR still shows whatever was pushed onto it.
   const deleted = await job.deleteBranch(repo, branch, head);
@@ -1158,22 +1334,26 @@ async function reconcileEarlierSyncBranch(args: {
 
 /**
  * The `reconcileEarlierSyncBranch` case of a branch that is gone: the result for the newest PR
- * from `branch` into `main` that was merged, when its head is ours, else undefined.
+ * from `branch` whose merge is in the default branch, when its head is ours, else undefined.
  */
 async function findMergedDeletedSyncBranch(
   octokit: GitSyncOctokit,
   repo: string,
   branch: string,
+  appSlug: string,
   analysis: SyncAnalysis,
   unresolvedPaths: readonly string[],
+  isWholeAtMerge: (merge: string | null) => Promise<boolean>,
   scope?: Sentry.Scope
 ): Promise<SyncResult | undefined> {
-  const merged = (await listSyncPullRequests(octokit, repo, branch)).find((pr) => pr.merged_at !== null);
+  const { defaultBranch, toSha } = analysis.input;
+  const pulls = await listSyncPullRequests(octokit, repo, branch, defaultBranch);
+  const merged = await findMergeInDefaultBranch(octokit, analysis, pulls, scope);
   if (!merged || !merged.merge_commit_sha || !FULL_SHA_RE.test(merged.head.sha)) return undefined;
   const head = merged.head.sha;
   if (head !== analysis.baselineSha) {
     try {
-      await confirmResetSafe(octokit, repo, branch, analysis.baselineSha, head, scope);
+      await confirmResetSafe(octokit, repo, branch, analysis.baselineSha, head, appSlug, scope);
     } catch (error) {
       const status = httpStatusOf(error);
       if (!(error instanceof SyncBranchNotOursError) && status !== 404 && status !== 422) throw error;
@@ -1186,32 +1366,146 @@ async function findMergedDeletedSyncBranch(
       return undefined;
     }
   }
-  return mergedResult(merged, repo, head, scope, unresolvedPaths);
+  const isWhole = await isWholeAtMerge(merged.merge_commit_sha);
+  return mergedResult(merged, repo, head, defaultBranch, toSha, scope, unresolvedPaths, isWhole);
 }
 
 /**
- * Throws a retryable `branch_moved_before_pr` unless `commit` is in `main`'s history. GitHub's
- * compare reads `main...commit` as `identical` or `behind` exactly when it is. `ahead` or
- * `diverged` means the commit never reached main: the branch moved between the push and the PR.
+ * Whether the student's repository has the handout's version of every path that the update touches at `head`, by content
+ * and mode, and none of the paths it removes. Asked of GitHub, because no git runs under the limiters. False when the
+ * listing is incomplete.
  */
-async function assertCommitInMain(
+async function hasUpdateAt(
   octokit: GitSyncOctokit,
   repoFullName: string,
-  branchName: string,
-  commit: string,
+  analysis: SyncAnalysis,
+  head: string
+): Promise<boolean> {
+  const [owner, repo] = repoFullName.split("/");
+  const { data } = await octokit.request("GET /repos/{owner}/{repo}/git/trees/{tree_sha}", {
+    owner,
+    repo,
+    tree_sha: head,
+    recursive: "true"
+  });
+  if (data.truncated) return false;
+  const entries = new Map(data.tree.map((entry) => [entry.path, entry]));
+  return analysis.files.every(({ change }) => {
+    const entry = entries.get(change.path);
+    if (change.status === "removed") return entry === undefined;
+    return entry !== undefined && entry.sha === change.newOid && entry.mode === change.newMode;
+  });
+}
+
+/**
+ * The head of the default branch, read now, once it is known to have this update: it has the handout's version of every
+ * touched path (`isInSync`), or the branch itself was at `commit`. Otherwise throws a retryable `branch_moved_before_pr`.
+ *
+ * GitHub's "No commits between" shows neither. The sync's branch can have moved since the push. And a merge that has the
+ * commit as its second parent only needn't have kept any of its files, as after `git merge -s ours`.
+ */
+async function confirmInDefaultBranch(
+  octokit: GitSyncOctokit,
+  repoFullName: string,
+  pushed: Pushed,
+  scope?: Sentry.Scope
+): Promise<{ head: string; isInSync: boolean }> {
+  const { branch, commit } = pushed.plan;
+  const { defaultBranch } = pushed.analysis.input;
+  const head = await readDefaultBranchHead(octokit, repoFullName, defaultBranch, scope);
+  if (await hasUpdateAt(octokit, repoFullName, pushed.analysis, head)) return { head, isInSync: true };
+  if (await isFirstParentAncestor(octokit, repoFullName, commit, head, scope)) return { head, isInSync: false };
+  scope?.setTag("sync_branch_moved_before_pr", "true");
+  throw new GitSyncRetryableError(
+    `GitHub found no commits between ${defaultBranch} and ${branch}, but the update of the pushed commit ` +
+      `${commit.substring(0, 7)} is not in ${defaultBranch} at ${head.substring(0, 7)}`,
+    "branch_moved_before_pr"
+  );
+}
+
+/**
+ * Throws a retryable error unless `current` is the default branch the job read at its start. Somebody can change it
+ * during a job, and what was delivered to the earlier one doesn't count then. The next attempt works with the new one.
+ */
+function assertSameDefaultBranch(repoFullName: string, expected: string, current: string | undefined): void {
+  if (current === expected) return;
+  throw new GitSyncRetryableError(
+    `The default branch of ${repoFullName} was ${expected} when the sync started and is ${current ?? "unknown"} now, so ` +
+      `the update isn't known to be delivered`,
+    "branch_moved_before_pr"
+  );
+}
+
+/** `assertSameDefaultBranch` with the default branch that GitHub reports now. */
+async function assertDefaultBranchUnchanged(
+  octokit: GitSyncOctokit,
+  repoFullName: string,
+  expected: string,
   scope?: Sentry.Scope
 ): Promise<void> {
   const [owner, repo] = repoFullName.split("/");
-  const { data } = await octokit.request("GET /repos/{owner}/{repo}/compare/{basehead}", {
+  const { data } = await octokit.request("GET /repos/{owner}/{repo}", { owner, repo });
+  if (data.default_branch !== expected) scope?.setTag("default_branch_changed", "true");
+  assertSameDefaultBranch(repoFullName, expected, data.default_branch);
+}
+
+/** The commit that the default branch is at now. Throws a retryable error when that branch isn't `expected` any more. */
+async function readDefaultBranchHead(
+  octokit: GitSyncOctokit,
+  repoFullName: string,
+  expected: string,
+  scope?: Sentry.Scope
+): Promise<string> {
+  await assertDefaultBranchUnchanged(octokit, repoFullName, expected, scope);
+  const [owner, repo] = repoFullName.split("/");
+  const { data } = await octokit.request("GET /repos/{owner}/{repo}/git/ref/{ref}", {
     owner,
     repo,
-    basehead: `main...${commit}`
+    ref: `heads/${expected}`
   });
-  if (data.status === "identical" || data.status === "behind") return;
-  scope?.setTag("sync_branch_moved_before_pr", String(data.status));
+  return data.object.sha;
+}
+
+/**
+ * The last check of a result that says the update is in the default branch. That branch still has to be `expected`, and
+ * `inspectedHead`, the commit that the result was read from, still has to be in it: somebody can have reset the branch
+ * since, and then what was seen there is gone. A result without such a commit claims nothing about one.
+ */
+async function assertStillInDefaultBranch(
+  octokit: GitSyncOctokit,
+  repoFullName: string,
+  expected: string,
+  inspectedHead: string | undefined,
+  scope?: Sentry.Scope
+): Promise<void> {
+  if (inspectedHead === undefined) return await assertDefaultBranchUnchanged(octokit, repoFullName, expected, scope);
+  const head = await readDefaultBranchHead(octokit, repoFullName, expected, scope);
+  if (await isFirstParentAncestor(octokit, repoFullName, inspectedHead, head, scope)) return;
+  scope?.setTag("sync_inspected_head_discarded", "true");
   throw new GitSyncRetryableError(
-    `GitHub found no commits between main and ${branchName}, but the pushed commit ${commit.substring(0, 7)} ` +
-      `is not in main (compare status: ${String(data.status)}); the branch moved after the push`,
+    `The sync found the update in ${repoFullName} at ${inspectedHead.substring(0, 7)}, which is no longer in ` +
+      `${expected}, now at ${head.substring(0, 7)}`,
+    "branch_moved_before_pr"
+  );
+}
+
+/**
+ * Throws a retryable `branch_moved_before_pr` unless the merge is in the default branch. GitHub merges into whatever
+ * branch the pull request has at that moment, and somebody can have pointed it at another one since it was read.
+ */
+async function assertMergeInDefaultBranch(
+  octokit: GitSyncOctokit,
+  repoFullName: string,
+  prNumber: number,
+  defaultBranch: string,
+  mergeSha: string | undefined,
+  scope?: Sentry.Scope
+): Promise<void> {
+  const head = await readDefaultBranchHead(octokit, repoFullName, defaultBranch, scope);
+  if (await isFirstParentAncestor(octokit, repoFullName, mergeSha, head, scope)) return;
+  scope?.setTag("sync_pr_merged_elsewhere", "true");
+  throw new GitSyncRetryableError(
+    `Sync PR #${prNumber} for ${repoFullName} was merged as ${mergeSha ?? "an unknown commit"}, which isn't in ${defaultBranch}`,
     "branch_moved_before_pr"
   );
 }
@@ -1222,6 +1516,7 @@ async function attemptAutoMerge(
   repoFullName: string,
   prNumber: number,
   expectedHead: string,
+  defaultBranch: string,
   scope?: Sentry.Scope
 ): Promise<{ merged: boolean; mergeSha?: string }> {
   const [owner, repo] = repoFullName.split("/");
@@ -1230,14 +1525,15 @@ async function attemptAutoMerge(
     repo,
     pull_number: prNumber
   });
-  if (pr.base?.ref !== "main") {
+  assertSameDefaultBranch(repoFullName, defaultBranch, pr.base?.repo?.default_branch);
+  if (pr.base?.ref !== defaultBranch) {
     scope?.addBreadcrumb({
-      message: `Auto-merge refused for ${repoFullName} PR #${prNumber}: base branch is ${JSON.stringify(pr.base?.ref)}, expected "main"`,
+      message: `Auto-merge refused for ${repoFullName} PR #${prNumber}: base branch is ${JSON.stringify(pr.base?.ref)}, expected ${JSON.stringify(defaultBranch)}`,
       category: "sync",
       level: "warning"
     });
     throw new GitSyncRetryableError(
-      `Sync PR #${prNumber} for ${repoFullName} targets ${JSON.stringify(pr.base?.ref)} instead of main`,
+      `Sync PR #${prNumber} for ${repoFullName} targets ${JSON.stringify(pr.base?.ref)} instead of ${defaultBranch}`,
       "branch_moved_before_pr"
     );
   }
@@ -1305,14 +1601,25 @@ async function deliverPullRequest(args: {
   const { octokit, repo, pushed, fromSha, toSha, syncedRepoSha, autoMerge, waitBeforeMerge, sleep, signal, scope } =
     args;
   const { branch, commit, unresolved } = pushed.plan;
+  const { baselineSha } = pushed.analysis;
+  const { defaultBranch } = pushed.analysis.input;
+  /** `pushed.isWhole` for the branch that `head` is of, or was merged into: its history can have been replaced since. */
+  const isWholeAt = async (head: string | null | undefined) =>
+    pushed.isWhole && (await isFirstParentAncestor(octokit, repo, baselineSha, head, scope));
+  const mergedOursResult = async (pr: SyncPullRequest) =>
+    mergedResult(pr, repo, commit, defaultBranch, toSha, scope, allUnresolved, await isWholeAt(pr.merge_commit_sha));
   const allUnresolved = unresolved.map((f) => f.path);
   const unresolvedPaths = unresolved.length > 0 ? allUnresolved : undefined;
 
   // §5.9: the lookup comes before creation, again after the push, for a merge that landed while
   // this job was pushing.
-  const existing = await listSyncPullRequests(octokit, repo, branch);
-  const mergedOurs = existing.find((pr) => isMergedAt(pr, commit));
-  if (mergedOurs) return { result: mergedResult(mergedOurs, repo, commit, scope, allUnresolved) };
+  const existing = await listSyncPullRequests(octokit, repo, branch, defaultBranch);
+  const findMergedOurs = (pulls: SyncPullRequest[]) => {
+    const ours = pulls.filter((pr) => isMergedAt(pr, commit));
+    return findMergeInDefaultBranch(octokit, pushed.analysis, ours, scope);
+  };
+  const mergedOurs = await findMergedOurs(existing);
+  if (mergedOurs) return { result: await mergedOursResult(mergedOurs) };
 
   const effectiveAutoMerge = resolveAutoMerge(autoMerge, unresolved);
   scope?.setTag("unresolved_file_count", String(unresolved.length));
@@ -1334,7 +1641,7 @@ async function deliverPullRequest(args: {
     fromSha,
     baselineSha: pushed.analysis.baselineSha,
     // Recorded only when the job really built on `S`. When `S` was unreachable the engine fell
-    // back to the head of main, and the body has to say so.
+    // back to the head of the default branch, and the body has to say so.
     baselineWasRecorded:
       syncedRepoSha !== null &&
       !pushed.analysis.tags.sync_baseline_unreachable &&
@@ -1371,33 +1678,40 @@ async function deliverPullRequest(args: {
         title: syncPullRequestTitle(toSha),
         body,
         head: branch,
-        base: "main"
+        base: defaultBranch
       });
       prNumber = pr.number;
       prUrl = `https://github.com/${repo}/pull/${prNumber}`;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       if (errorMessage.includes("No commits between")) {
-        // GitHub compared the branch as it stands now, not the commit this job pushed. If the
-        // branch was reset to main since the push, the refusal says nothing about our commit,
-        // and recording the repo as synced would lose the update. Ask about the commit itself.
-        await assertCommitInMain(octokit, repo, branch, commit, scope);
+        const { head, isInSync } = await confirmInDefaultBranch(octokit, repo, pushed, scope);
         scope?.addBreadcrumb({
           message: `No commits between branches - repository already up to date`,
           category: "sync",
           level: "info"
         });
-        // This commit is in main's history, so it is the commit that delivered the update and the
-        // baseline to record with it. Not the head of main, which may hold later student commits
-        // that must stay outside the baseline (§6.2). When files were left unresolved for the
-        // student, report a partial merged delivery rather than `no_changes` so the handler keeps
-        // `unresolved_paths` on the repository row. The branch goes only while it is still at
-        // that commit; the caller deletes it.
+        // The head goes with the claim: it is the commit that was looked at. Later commits can have undone the update, so
+        // it is verified only when its files were compared or it is this job's own commit. When files were left to the
+        // student, this is a partial merged delivery rather than `no_changes`, so that the handler keeps
+        // `unresolved_paths` on the repository row. The branch goes only while it is still at the pushed commit; the
+        // caller deletes it.
         return {
           result:
-            unresolvedPaths !== undefined
-              ? { success: true, merged: true, merge_sha: commit, unresolved_paths: unresolvedPaths }
-              : { success: true, no_changes: true, repo_head_sha: commit },
+            unresolvedPaths !== undefined && !isInSync
+              ? {
+                  success: true,
+                  merged: true,
+                  merge_sha: commit,
+                  repo_head_sha: head,
+                  unresolved_paths: unresolvedPaths
+                }
+              : {
+                  success: true,
+                  no_changes: true,
+                  repo_head_sha: head,
+                  ...verifiedDelivery(toSha, (isInSync || head === commit) && (await isWholeAt(head)))
+                },
           deleteBranch: { branch, expect: commit }
         };
       }
@@ -1410,9 +1724,9 @@ async function deliverPullRequest(args: {
         category: "sync",
         level: "info"
       });
-      const again = await listSyncPullRequests(octokit, repo, branch);
-      const mergedNow = again.find((pr) => isMergedAt(pr, commit));
-      if (mergedNow) return { result: mergedResult(mergedNow, repo, commit, scope, allUnresolved) };
+      const again = await listSyncPullRequests(octokit, repo, branch, defaultBranch);
+      const mergedNow = await findMergedOurs(again);
+      if (mergedNow) return { result: await mergedOursResult(mergedNow) };
       const openNow = again.find((pr) => pr.state === "open");
       if (!openNow) throw error;
       prNumber = openNow.number;
@@ -1428,10 +1742,12 @@ async function deliverPullRequest(args: {
     // is merged after one.
     await abortableSleep(sleep, waitBeforeMerge, signal);
     throwIfAborted(signal, "before the merge");
-    const result = await attemptAutoMerge(octokit, repo, prNumber, commit, scope);
+    const result = await attemptAutoMerge(octokit, repo, prNumber, commit, defaultBranch, scope);
     merged = result.merged;
     mergeSha = result.mergeSha;
+    if (merged) await assertMergeInDefaultBranch(octokit, repo, prNumber, defaultBranch, mergeSha, scope);
   }
+  const isWhole = merged ? await isWholeAt(mergeSha) : pushed.isWhole;
   return {
     result: {
       success: true,
@@ -1439,7 +1755,12 @@ async function deliverPullRequest(args: {
       pr_url: prUrl,
       merged,
       merge_sha: mergeSha,
-      unresolved_paths: unresolvedPaths
+      pr_head_sha: commit,
+      base_branch: defaultBranch,
+      from_repo_sha: baselineSha,
+      ...(isWhole ? { verifiable_delivery: true } : {}),
+      unresolved_paths: unresolvedPaths,
+      ...verifiedDelivery(toSha, merged && isWhole)
     }
   };
 }

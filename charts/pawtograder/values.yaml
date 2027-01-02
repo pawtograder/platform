@@ -1912,15 +1912,17 @@ edgeFunctions:
 # isolate. Which queue sync messages land in is a database setting
 # (public.system_settings `handout_sync_engine`), not a chart value, so
 # enabling this Deployment changes nothing until that setting says "git" or
-# turns on shadow mode.
+# turns on shadow mode. The same process reads `repository_seed`, which stays
+# empty until `group_repo_transitions_enabled` is set to true.
 #
 # Off by default. Its image runs supabase/functions/handout-sync-worker/main.ts.
 #
 # Enabling this requires the image tag to EXIST in the registry. The image
-# build is not a prerequisite of deploy-staging or publish-chart in
-# release-images.yml (so a flaky fetch there cannot block unrelated deploys),
-# which means a deploy can reference a tag that was never pushed. The visible
-# failure is an ImagePullBackOff on this Deployment alone; check the
+# CI checks this where it knows the values: deploy-staging and publish-chart in
+# release-images.yml refuse to proceed without the image when a shipped values
+# file enables the worker, and preview.yml builds it when values-preview.yaml
+# does. A deploy from your own values has no such check, and the visible failure
+# is an ImagePullBackOff on this Deployment alone; check the
 # build-handout-sync-worker job for that commit.
 # -----------------------------------------------------------------------------
 handoutSyncWorker:
@@ -1964,12 +1966,13 @@ handoutSyncWorker:
   # disk. Exceeding sizeLimit evicts THIS pod only (its jobs redeliver after the
   # visibility timeout). The worker evicts cached templates by LRU above
   # workEvictPercent of this size (spec §5.1), so the gap between that and 100%
-  # is the headroom for in-flight job scratch. Each job may hold a student repo
-  # and a newly fetched template, both up to maxRepoKib, so the chart refuses
-  #   concurrency x 2 x maxRepoKib > workSizeLimit x (100 - workEvictPercent)%
-  # Shipped: 2 x 2 x 2 GiB = 8 GiB against 40% of 20Gi = 8 GiB. Raising
+  # is the headroom for in-flight job scratch. A repository seed may hold its
+  # source and its target with full history, plus handout objects and pack
+  # scratch, each up to maxRepoKib, so the chart refuses
+  #   concurrency x 3 x maxRepoKib > workSizeLimit x (100 - workEvictPercent)%
+  # Shipped: 2 x 3 x 2 GiB = 12 GiB against 40% of 32Gi = 12.8 GiB. Raising
   # concurrency needs a larger workSizeLimit (or more replicas instead).
-  workSizeLimit: 20Gi
+  workSizeLimit: 32Gi
   workEvictPercent: 60
   # /tmp is HOME for the Deno process. git children get the job directory as
   # HOME instead (spec §8.2), so this only needs room for Deno's own scratch.
@@ -2013,6 +2016,16 @@ handoutSyncWorker:
     # shared/internal Redis, REDIS_URL comes from pawtograder-redis, as for the
     # edge functions.
     redis: ""
+    # FORGEJO_WORKER_USERNAME and FORGEJO_WORKER_TOKEN, read only with
+    # forgejo.enabled: the git worker's own Forgejo account, not a site admin.
+    # forgejo-reconciler puts it in each class org's pawtograder-git-worker team.
+    # Name a Secret of its own here, or the edge functions get the token as well.
+    forgejo: ""
+  forgejo:
+    # Run git on Forgejo as the site admin when the account above isn't set up.
+    # That hands this pod a password that can change every repository and user, so
+    # it is for clusters that accept the risk. The password needs 12 characters.
+    useAdmin: false
   # Plain env entries appended after the chart's own (same shape as
   # edgeFunctions.extraEnv). Not a route for secrets. NODE_ENV and
   # INJECT_DLQ_FAILURE are refused: together they make processEnvelope() fail
@@ -2022,8 +2035,8 @@ handoutSyncWorker:
   # args. The image's CMD is empty on purpose, so the worker does not start
   # without the list the chart renders. The chart always includes Kong (the
   # SUPABASE_URL host and port), api.github.com:443 and the metrics listener
-  # (0.0.0.0:metricsPort). git is a separate process and is not affected: the
-  # pod's egress policy is what bounds it (spec §8.5). Each entry is host:port.
+  # (0.0.0.0:metricsPort), and Forgejo's Service with forgejo.enabled. git is a
+  # separate process and is not affected: the pod's egress policy is what bounds it (spec §8.5). Each entry is host:port.
   allowNet:
     # The Redis host REDIS_URL names. Empty derives it for provider=internal
     # (pawtograder-redis:<redis.internal.service.port>) and provider=shared
@@ -2037,8 +2050,9 @@ handoutSyncWorker:
     sentry: ""
     # Anything else the worker's JavaScript must reach, host:port each.
     extraHosts: []
-  # The worker's own NetworkPolicy (spec §8.5). Egress: DNS, Kong, Redis, and
-  # HTTPS to public addresses (GitHub), nothing else. Ingress: the metrics port
+  # The worker's own NetworkPolicy (spec §8.5). Egress: DNS, Kong, Redis, this
+  # release's Forgejo (with forgejo.enabled), and HTTPS to public addresses
+  # (GitHub), nothing else. Ingress: the metrics port
   # from networkPolicy.monitoringNamespaceSelector when monitoring.enabled,
   # nothing otherwise. Independent of the release-wide networkPolicy.enabled,
   # whose allow rules exclude this pod only while this policy is enabled. Requires a CNI that enforces

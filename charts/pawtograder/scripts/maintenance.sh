@@ -97,7 +97,12 @@ STABLE_WRITERS=(functions web rest auth storage realtime handout-sync-worker)
 SUSPEND_CRONJOBS=(audit-partitions backup-restore-drill backup-pitr-drill backup-verify walg-retention)
 
 # pgmq queue tables reported as informational backlog (durable; not a gate).
-DRAIN_QUEUES=(q_async_calls q_async_calls_low_priority q_gradebook_row_recalculate q_discord_async_calls)
+DRAIN_QUEUES=(q_async_calls q_async_calls_low_priority q_gradebook_row_recalculate q_discord_async_calls q_handout_sync q_repository_seed)
+
+# public.system_settings key that lets assignment groups start repository
+# transitions. `down` turns it off, so no split or merge starts while its worker
+# is fenced; `up` restores the recorded value.
+TRANSITIONS_SETTING=group_repo_transitions_enabled
 
 # ----------------------------------------------------------------------------
 # Output helpers
@@ -203,17 +208,17 @@ psql_exec() {
     psql -U "$PG_SUPERUSER" -d "$PG_DB" -v ON_ERROR_STOP=1 -tAc "$1"
 }
 
-# Sum of pending+in-flight messages across the drain queues.
+# Sum of pending+in-flight messages across the drain queues that exist. A window
+# can open on a database that predates a queue's migration, and one missing table
+# would fail the whole count. Prints nothing if the database can't be read.
 queue_depth() {
-  local sql="SELECT COALESCE("
-  local first=true q
-  for q in "${DRAIN_QUEUES[@]}"; do
-    $first || sql+=" + "
-    sql+="(SELECT count(*) FROM pgmq.${q})"
-    first=false
+  local names tables q sql=""
+  names="$(printf "'%s'," "${DRAIN_QUEUES[@]}")"
+  tables="$(psql_ro "SELECT string_agg(tablename, ',') FROM pg_tables WHERE schemaname = 'pgmq' AND tablename IN (${names%,});")"
+  for q in ${tables//,/ }; do
+    sql+="${sql:+ + }(SELECT count(*) FROM pgmq.${q})"
   done
-  sql+=", 0);"
-  psql_ro "$sql"
+  [ -z "$sql" ] || psql_ro "SELECT ${sql};"
 }
 
 # ----------------------------------------------------------------------------
@@ -451,6 +456,15 @@ cmd_down() {
   esac
   printf '%s' "$active_jobs" > "$tmp/cron_jobids"
   log "active cron jobs: ${active_jobs:-none}"
+  # Same sentinel. Base64 keeps the jsonb exact (psql_ro strips whitespace) and
+  # safe to put back into SQL. Empty means the database has no such row yet.
+  local transitions_read
+  transitions_read="$(psql_ro "SELECT 'MARK:' || COALESCE((SELECT encode(convert_to(value::text, 'UTF8'), 'base64') FROM public.system_settings WHERE key = '${TRANSITIONS_SETTING}'), '');")"
+  case "$transitions_read" in
+    MARK:*) printf '%s' "${transitions_read#MARK:}" > "$tmp/transitions_setting" ;;
+    *) die "could not read ${TRANSITIONS_SETTING} from ${PG_POD} (got '${transitions_read:-<empty>}'). Aborting before any change. Check the DB and retry." ;;
+  esac
+  log "${TRANSITIONS_SETTING}: $(if [ -s "$tmp/transitions_setting" ]; then base64 -d < "$tmp/transitions_setting"; else echo 'not set'; fi)"
 
   # --- Capture the rest of prior state, then persist it BEFORE any destructive
   #     fence action, so `up` can restore even if the fence is interrupted. ---
@@ -509,6 +523,7 @@ cmd_down() {
   if ! $DRY_RUN; then
     k create configmap "$STATE_CM" \
       --from-file=cron_jobids="$tmp/cron_jobids" \
+      --from-file=transitions_setting="$tmp/transitions_setting" \
       --from-file=functions_hpa="$tmp/functions_hpa" \
       --from-file=deploy_replicas="$tmp/deploy_replicas" \
       --from-file=cronjobs_suspend="$tmp/cronjobs_suspend" \
@@ -524,6 +539,10 @@ cmd_down() {
   step "2/6 pg_cron" "pausing scheduled jobs"
   psql_exec "UPDATE cron.job SET active=false WHERE active;"
   ok "pg_cron paused"
+  if [ -s "$tmp/transitions_setting" ]; then
+    psql_exec "UPDATE public.system_settings SET value = 'false'::jsonb, updated_at = now() WHERE key = '${TRANSITIONS_SETTING}';"
+    ok "${TRANSITIONS_SETTING} turned off"
+  fi
 
   # 3. Fence: put the maintenance page up AND scale EVERY writer tier to 0 in one
   #    step. Producers on the web host see the 503 page; edge-runtime's
@@ -762,6 +781,15 @@ cmd_up() {
     ok "resumed cron jobs: ${jobids}"
   else
     log "no cron jobs were active at down time; nothing to resume"
+  fi
+  # Empty when the row did not exist, or when an older script opened the window
+  # and so never turned the setting off.
+  local transitions; transitions="$(sget transitions_setting)"
+  if [ -n "$transitions" ]; then
+    [[ "$transitions" =~ ^[A-Za-z0-9+/=]+$ ]] \
+      || die "transitions_setting in ${STATE_CM} is not base64. Restore aborted with the page still up; fix the ConfigMap (base64 of the JSON value) and retry '$0 up'."
+    psql_exec "UPDATE public.system_settings SET value = convert_from(decode('${transitions}', 'base64'), 'UTF8')::jsonb, updated_at = now() WHERE key = '${TRANSITIONS_SETTING}';"
+    ok "${TRANSITIONS_SETTING} restored to $(base64 -d <<<"$transitions")"
   fi
 
   # 5. Wait for the restored tiers to be READY before dropping the page. Flipping

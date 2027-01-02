@@ -260,9 +260,11 @@ $$;
 drop trigger fail_archive on public.forgejo_repo_archives;
 select pg_temp.check('5d a retry of the final departure succeeds',
   public.leave_forgejo_assignment_group(pg_temp.member_id('last')));
-select pg_temp.check('5e the final departure removes membership, disables the repo, and queues one archive',
-  pg_temp.member_id('last') is null and pg_temp.pending(pg_temp.n('last-member')) = 1 and
-  (select not is_github_ready from public.repositories where repository = pg_temp.n('last-member')));
+-- The group has no submissions, so it goes too; assignment-group-archival-and-lineage.sql covers the group that has.
+select pg_temp.check('5e the final departure removes the group and its repo row, and queues one archive',
+  not exists (select 1 from public.assignment_groups where id = pg_temp.g('g7')) and
+  pg_temp.pending(pg_temp.n('last-member')) = 1 and
+  not exists (select 1 from public.repositories where repository = pg_temp.n('last-member')));
 
 -- 6: Forgejo-only courses work with both null and empty GitHub orgs.
 update public.classes set github_org = null where id = pg_temp.cls();
@@ -279,8 +281,12 @@ select pg_temp.check('6a an all-preserved cleanup reports what it kept',
           (result#>>'{summary,skipped_not_in_group}')::int = 2 and
           (result#>>'{summary,repositories_deleted}')::int = 0 from cleanup_only_kept));
 
+with g as (
+  insert into public.assignment_groups (assignment_id, class_id, name) values (pg_temp.a(), pg_temp.cls(), 'g8') returning id
+)
+insert into fx_g select 'g8', id from g;
 insert into public.assignment_groups_members (assignment_group_id, assignment_id, class_id, profile_id, added_by)
-select pg_temp.g('g7'), pg_temp.a(), pg_temp.cls(), priv, priv from fx_members where name = 'last';
+select pg_temp.g('g8'), pg_temp.a(), pg_temp.cls(), priv, priv from fx_members where name = 'last';
 update public.classes set github_org = '' where id = pg_temp.cls();
 create temp table cleanup_mixed as select public.cleanup_individual_repositories_for_assignment(
   pg_temp.cls(), pg_temp.a()

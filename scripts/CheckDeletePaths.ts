@@ -1,6 +1,6 @@
 /**
- * Checks that every code path deleting `repositories` or `submissions` rows still handles
- * every table that references them.
+ * Checks that every code path deleting `repositories`, `submissions`, `assignment_groups` or
+ * `repository_seed_jobs` rows still handles every table that references them.
  *
  * Foreign keys into these tables are deliberately not ON DELETE CASCADE. A submission carries
  * grades, reviews, comments and regrade requests, and a cascade would delete all of it without
@@ -10,17 +10,20 @@
  * this). This script moves that failure to CI.
  *
  * Errors (exit 1), all read from the catalog of a migrated database:
- *   - a foreign key into repositories or submissions that FOREIGN_KEYS below does not list, or
+ *   - a foreign key into one of those tables that FOREIGN_KEYS below does not list, or
  *     lists with a different ON DELETE rule. Decide how each delete path handles the new table,
  *     then add it to FOREIGN_KEYS. A new key should be NO ACTION, not CASCADE.
  *   - an entry in FOREIGN_KEYS that no longer exists.
  *   - a SQL path in SQL_DELETE_PATHS whose body (comments stripped) does not name a table that
  *     references its target with NO ACTION or RESTRICT, unless the path lists it in `leaves`.
+ *   - a SQL path that does not name a table in ARRAY_REFERENCES for its target. Those tables hold ids of
+ *     the target in an array column, which the catalog does not show as a reference.
  *   - a SQL function, or a file under supabase/functions, app, lib or scripts, that deletes from
- *     repositories or submissions and is not registered here. Delete repositories through
- *     public.delete_repository_rows; register a new submission delete path below.
+ *     one of those tables and is not registered here. Delete repositories through
+ *     public.delete_repository_rows, and an emptied group through
+ *     public.dissolve_or_archive_empty_assignment_group; register a new submission delete path below.
  *
- * Not checked automatically: the TypeScript rollbacks in TS_DELETE_PATHS. Each deletes one
+ * Not checked automatically: the TypeScript paths in TS_DELETE_PATHS. A submission rollback deletes one
  * submission it has just created, so it only clears the child rows the create-submission path
  * itself writes. When that path starts writing a new child table, add the table to the rollback
  * by hand. The rollbacks throw on any delete error, so a missed table fails safe.
@@ -35,11 +38,12 @@ import { Client } from "pg";
 const DB_URL =
   process.env.SUPABASE_DB_URL ?? process.env.DATABASE_URL ?? "postgresql://postgres:postgres@127.0.0.1:54322/postgres";
 
-type Target = "repositories" | "submissions";
+const TARGETS = ["repositories", "submissions", "assignment_groups", "repository_seed_jobs"] as const;
+type Target = (typeof TARGETS)[number];
 type OnDelete = "no action" | "restrict" | "cascade" | "set null" | "set default";
 
 /**
- * Every foreign key into repositories and submissions, keyed by constraint name. `note` says how
+ * Every foreign key into the target tables, keyed by constraint name. `note` says how
  * the delete paths treat it; CASCADE and SET NULL entries predate this check.
  */
 const FOREIGN_KEYS: Record<
@@ -116,6 +120,27 @@ const FOREIGN_KEYS: Record<
     target: "repositories",
     onDelete: "no action",
     note: "deleted by delete_repository_rows and delete_assignment_with_all_data"
+  },
+  repository_seed_jobs_source_repository_id_fkey: {
+    table: "repository_seed_jobs",
+    column: "source_repository_id",
+    target: "repositories",
+    onDelete: "no action",
+    note: "delete_repository_rows refuses an active job and deletes the others"
+  },
+  repository_seed_jobs_target_repository_id_fkey: {
+    table: "repository_seed_jobs",
+    column: "target_repository_id",
+    target: "repositories",
+    onDelete: "no action",
+    note: "delete_repository_rows refuses an active job and deletes the others"
+  },
+  repository_git_leases_repository_id_fkey: {
+    table: "repository_git_leases",
+    column: "repository_id",
+    target: "repositories",
+    onDelete: "no action",
+    note: "delete_repository_rows refuses a live lease and deletes an expired one"
   },
   // ── into submissions ──
   grader_results_submission_id_fkey: {
@@ -306,51 +331,227 @@ const FOREIGN_KEYS: Record<
     target: "submissions",
     onDelete: "no action",
     note: "short-lived file ingestion lease; deleted by cleanup_individual_repositories_for_assignment, delete_assignment_with_all_data and delete_rejected_submission_with_lease"
+  },
+  repository_seed_jobs_source_submission_id_fkey: {
+    table: "repository_seed_jobs",
+    column: "source_submission_id",
+    target: "submissions",
+    onDelete: "no action",
+    note: "cleared by cleanup_individual_repositories_for_assignment; delete_assignment_with_all_data deletes the job"
+  },
+  repository_seed_jobs_resulting_submission_id_fkey: {
+    table: "repository_seed_jobs",
+    column: "resulting_submission_id",
+    target: "submissions",
+    onDelete: "no action",
+    note: "cleared by cleanup_individual_repositories_for_assignment and delete_rejected_submission_with_lease; delete_assignment_with_all_data deletes the job"
+  },
+  // ── into assignment_groups ──
+  assignment_groups_members_assignment_group_id_fkey: {
+    table: "assignment_groups_members",
+    column: "assignment_group_id",
+    target: "assignment_groups",
+    onDelete: "no action",
+    note: "a group is dissolved only when it has no members"
+  },
+  assignment_group_invitation_assignment_group_id_fkey: {
+    table: "assignment_group_invitations",
+    column: "assignment_group_id",
+    target: "assignment_groups",
+    onDelete: "no action",
+    note: "deleted when the group is deleted or archived"
+  },
+  assignment_group_join_request_assignment_group_id_fkey: {
+    table: "assignment_group_join_request",
+    column: "assignment_group_id",
+    target: "assignment_groups",
+    onDelete: "no action",
+    note: "deleted with the group; archiving deletes the pending ones"
+  },
+  assignment_group_archive_snapshots_assignment_group_id_fkey: {
+    table: "assignment_group_archive_snapshots",
+    column: "assignment_group_id",
+    target: "assignment_groups",
+    onDelete: "no action",
+    note: "only archived groups have one, and only delete_assignment_with_all_data deletes those"
+  },
+  assignment_late_exception_assignment_group_id_fkey: {
+    table: "assignment_due_date_exceptions",
+    column: "assignment_group_id",
+    target: "assignment_groups",
+    onDelete: "no action",
+    note: "a group with one is archived, not deleted"
+  },
+  repositories_assignment_group_id_fkey: {
+    table: "repositories",
+    column: "assignment_group_id",
+    target: "assignment_groups",
+    onDelete: "no action",
+    note: "deleted through delete_repository_rows"
+  },
+  submissions_assignment_group_id_fkey: {
+    table: "submissions",
+    column: "assignment_group_id",
+    target: "assignment_groups",
+    onDelete: "no action",
+    note: "a group with one is archived, not deleted"
+  },
+  submission_files_assignment_group_id_fkey: {
+    table: "submission_files",
+    column: "assignment_group_id",
+    target: "assignment_groups",
+    onDelete: "no action",
+    note: "copied from the submission"
+  },
+  submission_artifacts_assignment_group_id_fkey: {
+    table: "submission_artifacts",
+    column: "assignment_group_id",
+    target: "assignment_groups",
+    onDelete: "no action",
+    note: "copied from the submission"
+  },
+  grader_results_assignment_group_id_fkey: {
+    table: "grader_results",
+    column: "assignment_group_id",
+    target: "assignment_groups",
+    onDelete: "no action",
+    note: "copied from the submission"
+  },
+  grader_result_tests_assignment_group_id_fkey: {
+    table: "grader_result_tests",
+    column: "assignment_group_id",
+    target: "assignment_groups",
+    onDelete: "no action",
+    note: "copied from the submission"
+  },
+  grader_result_output_assignment_group_id_fkey: {
+    table: "grader_result_output",
+    column: "assignment_group_id",
+    target: "assignment_groups",
+    onDelete: "no action",
+    note: "copied from the submission"
+  },
+  repository_check_runs_assignment_group_id_fkey: {
+    table: "repository_check_runs",
+    column: "assignment_group_id",
+    target: "assignment_groups",
+    onDelete: "no action",
+    note: "copied from the repository; deleted by delete_repository_rows"
+  },
+  deadline_regrade_candidates_assignment_group_id_fkey: {
+    table: "deadline_regrade_candidates",
+    column: "assignment_group_id",
+    target: "assignment_groups",
+    onDelete: "no action",
+    note: "copied from the repository; deleted by delete_repository_rows"
+  },
+  submission_pr_links_assignment_group_id_fkey: {
+    table: "submission_pr_links",
+    column: "assignment_group_id",
+    target: "assignment_groups",
+    onDelete: "cascade",
+    note: "the pull request a group submits from; predates this check"
+  },
+  submission_file_symbol_index_group_fkey: {
+    table: "submission_file_symbol_index",
+    column: "assignment_group_id",
+    target: "assignment_groups",
+    onDelete: "set null",
+    note: "derived, recomputable"
+  },
+  repository_seed_jobs_target_group_id_fkey: {
+    table: "repository_seed_jobs",
+    column: "target_group_id",
+    target: "assignment_groups",
+    onDelete: "no action",
+    note: "every job has a transition that names its group, and a group with a transition is archived, not deleted"
+  },
+  // ── into repository_seed_jobs ──
+  submissions_seed_job_id_fkey: {
+    table: "submissions",
+    column: "seed_job_id",
+    target: "repository_seed_jobs",
+    onDelete: "no action",
+    note: "cleared before the job is deleted; repository_seed_jobs.resulting_submission_id points back, so a path that deletes both clears both first"
   }
 };
 
 /**
- * SQL functions allowed to delete from repositories or submissions. Each must name every table
- * that references each of its `targets` with NO ACTION/RESTRICT, except the ones in `leaves`:
- * tables it relies on to block the delete instead of clearing them. Callers that delegate
+ * Tables that hold ids of a target in an array column, so no foreign key exists to read from the catalog.
+ * Every SQL path for the target must name them, or list them in `leaves`.
+ */
+const ARRAY_REFERENCES: Partial<Record<Target, string[]>> = {
+  // source_group_ids and target_group_ids
+  assignment_groups: ["assignment_group_transitions"]
+};
+
+/**
+ * SQL functions allowed to delete from the target tables. Each must name every table
+ * that references each of its `targets` with NO ACTION/RESTRICT, except the ones in `leaves` for that
+ * target: tables it relies on to block the delete instead of clearing them. Callers that delegate
  * repository deletion to delete_repository_rows only list submissions here.
  */
-const SQL_DELETE_PATHS: Record<string, { targets: Target[]; leaves?: string[] }> = {
-  delete_repository_rows: { targets: ["repositories"], leaves: ["submissions"] },
+const SQL_DELETE_PATHS: Record<string, { targets: Target[]; leaves?: Partial<Record<Target, string[]>> }> = {
+  delete_repository_rows: {
+    targets: ["repositories", "repository_seed_jobs"],
+    leaves: { repositories: ["submissions"] }
+  },
   cleanup_individual_repositories_for_assignment: { targets: ["submissions"] },
-  delete_assignment_with_all_data: { targets: ["submissions"] },
+  delete_assignment_with_all_data: { targets: ["submissions", "assignment_groups", "repository_seed_jobs"] },
+  // Deletes a group only when it has no members, submissions, due date exceptions or transitions, and archives it
+  // otherwise. The first five tables in `leaves` are filled from a submission, so such a group has none.
+  // delete_repository_rows clears the next two, and a seed job's transition names its group.
+  dissolve_or_archive_empty_assignment_group: {
+    targets: ["assignment_groups"],
+    leaves: {
+      assignment_groups: [
+        "submission_files",
+        "submission_artifacts",
+        "grader_results",
+        "grader_result_tests",
+        "grader_result_output",
+        "repository_check_runs",
+        "deadline_regrade_candidates",
+        "repository_seed_jobs"
+      ]
+    }
+  },
   // Deletes one submission autograder-create-submission just rejected. It clears only what the
-  // create path writes (the grading review, files and lease) and what grading automation may have
+  // create path writes (the grading review, files and lease), its link from a seed job, and what grading automation may have
   // added meanwhile (review assignments and their tombstones); anything else blocks the delete.
   delete_rejected_submission_with_lease: {
     targets: ["submissions"],
-    leaves: [
-      "grader_results",
-      "grader_result_tests",
-      "submission_comments",
-      "submission_file_comments",
-      "submission_artifact_comments",
-      "submission_artifacts",
-      "submission_regrade_requests",
-      "submission_regrade_request_comments",
-      "repository_check_runs",
-      "deadline_regrade_candidates"
-    ]
+    leaves: {
+      submissions: [
+        "grader_results",
+        "grader_result_tests",
+        "submission_comments",
+        "submission_file_comments",
+        "submission_artifact_comments",
+        "submission_artifacts",
+        "submission_regrade_requests",
+        "submission_regrade_request_comments",
+        "repository_check_runs",
+        "deadline_regrade_candidates"
+      ]
+    }
   }
 };
 
 /**
- * TypeScript files allowed to delete from repositories or submissions directly. These rollbacks
- * remove one submission that the create-submission path just made; review them by hand when that
- * path starts writing a new child table.
+ * TypeScript files allowed to delete from the target tables directly. Review them by hand when a new
+ * child table appears. cleanupPushDirectSubmission removes one submission that the create-submission path
+ * just made.
  */
 const TS_DELETE_PATHS: Record<string, string> = {
   "supabase/functions/_shared/PushDirectSubmission.ts": "cleanupPushDirectSubmission"
 };
 
 const SOURCE_DIRS = ["app", "components", "hooks", "lib", "utils", "scripts", "supabase/functions"];
-const TS_DELETE = /\.from\(\s*["'](repositories|submissions)["']\s*\)\s*\.delete\(/g;
-const SQL_DELETE = /\bdelete\s+from\s+(?:"?public"?\.)?"?(repositories|submissions)"?(?![\w"])/gi;
+const TS_DELETE =
+  /\.from\(\s*["'](repositories|submissions|assignment_groups|repository_seed_jobs)["']\s*\)\s*\.delete\(/g;
+const SQL_DELETE =
+  /\bdelete\s+from\s+(?:"?public"?\.)?"?(repositories|submissions|assignment_groups|repository_seed_jobs)"?(?![\w"])/gi;
 
 const ON_DELETE: Record<string, OnDelete> = {
   a: "no action",
@@ -366,7 +567,7 @@ select c.conname as name, c.conrelid::regclass::text as tbl, c.confrelid::regcla
        (select string_agg(a.attname, ',' order by a.attnum) from pg_attribute a
          where a.attrelid = c.conrelid and a.attnum = any (c.conkey)) as col
 from pg_constraint c
-where c.contype = 'f' and c.confrelid in ('public.repositories'::regclass, 'public.submissions'::regclass)
+where c.contype = 'f' and c.confrelid in (${TARGETS.map((t) => `'public.${t}'::regclass`).join(", ")})
 `;
 
 // Every function in public, so unregistered delete sites are found as well as registered ones.
@@ -399,6 +600,13 @@ function sourceFiles(dir: string): string[] {
     return /\.(ts|tsx)$/.test(name) && !/\.d\.ts$/.test(name) ? [path] : [];
   });
 }
+
+const DELETE_INSTEAD: Record<Target, string> = {
+  repositories: "Call public.delete_repository_rows instead",
+  submissions: "Register it in scripts/CheckDeletePaths.ts, and make it fail on any delete error",
+  assignment_groups: "Call public.dissolve_or_archive_empty_assignment_group instead",
+  repository_seed_jobs: "Delete the repository through public.delete_repository_rows, which deletes its seed jobs"
+};
 
 const REVIEW_HINT =
   `review the delete paths: SQL ${Object.keys(SQL_DELETE_PATHS).join(", ")}; ` +
@@ -438,10 +646,7 @@ async function main() {
     }
 
     // 2. Registered SQL paths name every blocking child table; nothing else deletes directly.
-    const blocking = new Map<Target, Set<string>>([
-      ["repositories", new Set()],
-      ["submissions", new Set()]
-    ]);
+    const blocking = new Map<Target, Set<string>>(TARGETS.map((t) => [t, new Set(ARRAY_REFERENCES[t] ?? [])]));
     for (const fk of fks) {
       if (fk.deltype === "a" || fk.deltype === "r") {
         blocking.get(bareTable(fk.target) as Target)?.add(bareTable(fk.tbl));
@@ -459,11 +664,14 @@ async function main() {
       }
       for (const target of path.targets) {
         for (const child of blocking.get(target)!) {
-          if (path.leaves?.includes(child)) continue;
+          if (path.leaves?.[target]?.includes(child)) continue;
           if (!srcs.some((src) => new RegExp(`\\b${child}\\b`, "i").test(src))) {
             errors.push(
-              `public.${name} deletes ${target} but never touches ${child}, which references it with NO ACTION; ` +
-                `the delete will fail with 23503 once ${child} has a row. Delete those rows first, or list ${child} in its \`leaves\``
+              ARRAY_REFERENCES[target]?.includes(child)
+                ? `public.${name} deletes ${target} but never names ${child}, which holds their ids in an array column. ` +
+                    `Handle those rows, or list ${child} in its \`leaves\``
+                : `public.${name} deletes ${target} but never touches ${child}, which references it with NO ACTION; ` +
+                    `the delete will fail with 23503 once ${child} has a row. Delete those rows first, or list ${child} in its \`leaves\``
             );
           }
         }
@@ -476,10 +684,7 @@ async function main() {
         .find((target) => !SQL_DELETE_PATHS[name]?.targets.includes(target));
       if (directDeleteTarget) {
         errors.push(
-          `public.${name} deletes from ${directDeleteTarget} directly. ` +
-            (directDeleteTarget === "repositories"
-              ? "Call public.delete_repository_rows instead"
-              : "Register it in SQL_DELETE_PATHS in scripts/CheckDeletePaths.ts")
+          `public.${name} deletes from ${directDeleteTarget} directly. ${DELETE_INSTEAD[directDeleteTarget]}`
         );
       }
     }
@@ -492,12 +697,7 @@ async function main() {
       const text = readFileSync(file, "utf8");
       for (const m of text.matchAll(TS_DELETE)) {
         const line = text.slice(0, m.index).split("\n").length;
-        console.log(
-          `::error file=${rel},line=${line}::Direct delete from ${m[1]}. ` +
-            (m[1] === "repositories"
-              ? `Call the delete_repository_rows RPC instead.`
-              : `Register it in TS_DELETE_PATHS in scripts/CheckDeletePaths.ts, and make it throw on any delete error.`)
-        );
+        console.log(`::error file=${rel},line=${line}::Direct delete from ${m[1]}. ${DELETE_INSTEAD[m[1] as Target]}`);
         errors.push(`${rel}:${line} deletes from ${m[1]} directly`);
       }
     }

@@ -37,6 +37,7 @@ import { linkToSubPage } from "@/app/course/[course_id]/assignments/[assignment_
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { createClient } from "@/utils/supabase/client";
 import { Alert } from "@/components/ui/alert";
+import { ArchivedGroupBanner } from "@/components/ui/archived-group-banner";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import Link from "@/components/ui/link";
@@ -59,6 +60,7 @@ import {
   useRubricParts,
   useRubrics
 } from "@/hooks/useAssignment";
+import { useFormerGroupMembers, useIsSubmissionGroupArchived } from "@/hooks/useArchivedAssignmentGroups";
 import { useClassProfiles, useIsGraderOrInstructor, useIsReadOnly, useIsStudent } from "@/hooks/useClassProfiles";
 import { criterionPointsText } from "@/lib/rubric/criterionPointsText";
 import { useAssignmentGroupWithMembers, useCourseController } from "@/hooks/useCourseController";
@@ -1680,6 +1682,11 @@ function RubricSidebarConfirmButton() {
   const activeSubmissionReviewId = useActiveSubmissionReviewId();
   const review = useSubmissionReviewOrGradingReview(activeSubmissionReviewId ?? -1);
   const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(review?.rubric_id);
+  const isGroupArchived = useIsSubmissionGroupArchived();
+
+  if (isGroupArchived) {
+    return null;
+  }
 
   if (activeReviewAssignment && !ignoreAssignedReview && !activeReviewAssignment.completed_at) {
     return (
@@ -1709,6 +1716,8 @@ function RubricSidebarConfirmButton() {
 
 export function ListOfRubricsInSidebar({ scrollRootRef }: { scrollRootRef: React.RefObject<HTMLDivElement> }) {
   const unsortedRubrics = useRubrics();
+  const submission = useSubmissionMaybe();
+  const isGroupArchived = useIsSubmissionGroupArchived();
   const assignmentController = useAssignmentController();
   const activeSubmissionReviewId = useActiveSubmissionReviewId();
   const activeSubmissionReview = useSubmissionReviewOrGradingReview(activeSubmissionReviewId ?? -1);
@@ -1905,6 +1914,9 @@ export function ListOfRubricsInSidebar({ scrollRootRef }: { scrollRootRef: React
   return (
     <RubricDescriptionsContext.Provider value={showDescriptions}>
       <VStack w="100%">
+        {isGroupArchived && submission?.assignment_group_id != null && (
+          <ArchivedGroupBanner assignmentGroupId={submission.assignment_group_id} />
+        )}
         <RubricMenu />
         <Switch
           checked={showDescriptions}
@@ -2499,17 +2511,28 @@ export function RubricSidebar({ rubricId }: { rubricId: number }) {
   const assignmentGroupWithMembers = useAssignmentGroupWithMembers({
     assignment_group_id: submission?.assignment_group_id
   });
-  /** False only while we might still be loading the group row; avoid treating [] as "no group" during fetch. */
-  const groupMembersContextReady = !isGroupSubmission || assignmentGroupsTableReady;
   // Stable order — assignment_groups_members arrives via realtime in a
   // non-deterministic order across test runs, which would scramble the
   // per-student IndividualGradingStudentBlock rendering in screenshots. Sort
   // by member.id so the order is consistent within a session, and we'll let
   // each child render its own name.
-  const resolvedGroupMembers = [...(assignmentGroupWithMembers?.assignment_groups_members ?? [])].sort(
-    (a, b) => a.id - b.id
+  const currentGroupMembers: { profile_id: string }[] = [
+    ...(assignmentGroupWithMembers?.assignment_groups_members ?? [])
+  ].sort((a, b) => a.id - b.id);
+  // An archived group has no membership rows; its snapshot says whose per-student marks these are.
+  const archivedGroupId = assignmentGroupWithMembers?.archived_at != null ? assignmentGroupWithMembers.id : undefined;
+  const archivedGroupIds = useMemo(
+    () => (isGrader && archivedGroupId !== undefined ? [archivedGroupId] : []),
+    [isGrader, archivedGroupId]
   );
+  const { formerMembersByGroupId, loaded: formerMembersLoaded } = useFormerGroupMembers(archivedGroupIds);
+  const resolvedGroupMembers =
+    archivedGroupId !== undefined
+      ? (formerMembersByGroupId.get(archivedGroupId) ?? []).map((m) => ({ profile_id: m.id }))
+      : currentGroupMembers;
   const hasGroupMembers = isGroupSubmission && resolvedGroupMembers.length > 0;
+  /** False only while we might still be loading the group row; avoid treating [] as "no group" during fetch. */
+  const groupMembersContextReady = !isGroupSubmission || (assignmentGroupsTableReady && formerMembersLoaded);
 
   if (!rubric) {
     return (

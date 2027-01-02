@@ -9,7 +9,14 @@
  * Fixture setup calls git directly through `fixtureGit`. That is test scaffolding for building
  * remotes, not a second production spawn path.
  */
-import { assert, assertEquals, assertInstanceOf, assertRejects, assertStringIncludes } from "jsr:@std/assert@^1";
+import {
+  assert,
+  assertEquals,
+  assertInstanceOf,
+  assertRejects,
+  assertStringIncludes,
+  assertThrows
+} from "jsr:@std/assert@^1";
 import {
   GitRepoArchivedError,
   GitSyncError,
@@ -30,9 +37,18 @@ import {
   type GitResult,
   parseGitVersion,
   assertGitRuntime,
+  commitTree,
+  forgejoRemote,
   gh001Path,
+  isAncestor,
+  lsRemote,
+  lsRemoteDefaultBranch,
   lsRemoteSyncBranch,
+  mergeTreeWriteTree,
   parseLsRemoteExact,
+  pushRef,
+  revListCount,
+  revParse,
   runGit,
   runGitChecked,
   settleWithin
@@ -347,7 +363,10 @@ function hostileRequests(gitDir: string, bad: string): Array<[string, GitRequest
   return [
     ["fetch.repo", { op: "fetch", gitDir, repo: bad, target: { kind: "sha", sha: SHA_A } }],
     ["fetch.sha", { op: "fetch", gitDir, repo: GOOD_REPO, target: { kind: "sha", sha: bad } }],
-    ["fetch.trackingRef", { op: "fetch", gitDir, repo: GOOD_REPO, target: { kind: "main", trackingRef: bad } }],
+    [
+      "fetch.trackingRef",
+      { op: "fetch", gitDir, repo: GOOD_REPO, target: { kind: "branch", branch: "main", trackingRef: bad } }
+    ],
     ["push.repo", { op: "push", gitDir, repo: bad, commit: SHA_A, branch: GOOD_BRANCH, expect: null }],
     ["push.commit", { op: "push", gitDir, repo: GOOD_REPO, commit: bad, branch: GOOD_BRANCH, expect: null }],
     ["push.branch", { op: "push", gitDir, repo: GOOD_REPO, commit: SHA_A, branch: bad, expect: null }],
@@ -1394,7 +1413,7 @@ Deno.test(
             op: "fetch",
             gitDir: job,
             repo: "org/student",
-            target: { kind: "main", trackingRef: "refs/remotes/student/main" },
+            target: { kind: "branch", branch: "main", trackingRef: "refs/remotes/student/main" },
             depth: 1
           },
           ctx
@@ -2047,3 +2066,180 @@ Deno.test(
     assertEquals(fetchErr instanceof GitRepoArchivedError, false);
   }
 );
+
+// ---------------------------------------------------------------------------------------------
+// Providers
+// ---------------------------------------------------------------------------------------------
+
+const FETCH_A: GitRequest = { op: "fetch", gitDir: "/j", repo: "cs_1/hw.1", target: { kind: "sha", sha: SHA_A } };
+
+Deno.test("a Forgejo call allows only the configured protocol and scopes the header to its origin", async () => {
+  await withTempDir(async (dir) => {
+    const printEnv = await stubBinary(dir, "print-env", "exec /usr/bin/env");
+    for (const [base, protocol, origin] of [
+      ["http://forgejo-http:3000", "http", "http://forgejo-http:3000"],
+      ["https://git.example.edu/", "https", "https://git.example.edu"],
+      ["https://git.example.edu/forgejo", "https", "https://git.example.edu"]
+    ]) {
+      const { ctx, spawns, logs } = fileContext(dir, dir, {
+        remote: forgejoRemote(base),
+        credentials: { username: "worker", secret: "pw" },
+        testOnly: { gitBinary: printEnv }
+      });
+      const result = await runGit({ ...FETCH_A, gitDir: dir }, ctx);
+      const env = parseEnv(text(result.stdout));
+      assertEquals(env.get("GIT_ALLOW_PROTOCOL"), protocol);
+      assertEquals(env.get("GIT_CONFIG_KEY_0"), `http.${origin}/.extraheader`);
+      assertEquals(env.get("GIT_CONFIG_VALUE_0"), `AUTHORIZATION: basic ${btoa("worker:pw")}`);
+      const argv = spawns[0];
+      assert(argv.includes("http.followRedirects=false"));
+      assert(argv.includes(`protocol.${protocol}.allow=always`));
+      assert(argv.includes(`${base.replace(/\/$/, "")}/cs_1/hw.1.git`));
+      assert(!JSON.stringify(logs).includes(btoa("worker:pw")));
+    }
+  });
+});
+
+Deno.test("a remote off its configured origin, or a credential for the wrong provider, never spawns", async () => {
+  const spawned: string[][] = [];
+  const base = { home: "/h", log: () => {}, testOnly: { onSpawn: (a: readonly string[]) => spawned.push([...a]) } };
+  const forgejo = forgejoRemote("http://forgejo:3000");
+  const good = { ...FETCH_A, repo: GOOD_REPO } as GitRequest;
+  const bad: Array<[GitRequest, Partial<GitContext>]> = [
+    [good, { remote: { ...forgejo, remoteUrlFor: (n) => `http://evil:3000/${n}.git` } }],
+    [good, { remote: { ...forgejo, remoteUrlFor: (n) => `http://forgejo:3001/${n}.git` } }],
+    [good, { remote: { ...forgejo, remoteUrlFor: () => "http://forgejo:3000/other/repo.git" } }],
+    [good, { remote: { ...forgejo, remoteUrlFor: (n) => `http://u:p@forgejo:3000/${n}.git` } }],
+    [good, { remote: { ...forgejo, protocol: "https" } }],
+    [good, { remote: { protocol: "http", remoteUrlFor: (n) => `http://forgejo:3000/${n}.git` } }],
+    [good, { remote: { provider: "github", protocol: "http", remoteUrlFor: (n) => `http://github.com/${n}.git` } }],
+    [good, { remote: { provider: "gitlab" as "github", protocol: "https", remoteUrlFor: (n) => `https://x/${n}` } }],
+    [good, { remote: forgejo, token: "ghs_x" }],
+    [good, { credentials: { username: "u", secret: "p" } }],
+    [good, { remote: forgejo, token: "t", credentials: { username: "u", secret: "p" } }],
+    [{ ...good, repo: "../x" } as GitRequest, { remote: forgejo }],
+    // GitHub owners can't contain `_`.
+    [FETCH_A, {}]
+  ];
+  for (const [i, [req, ctx]] of bad.entries()) {
+    await assertRejects(() => runGit(req, { ...base, ...ctx }), InvalidSyncInputError, undefined, `case ${i}`);
+  }
+  assertEquals(spawned, []);
+  for (const url of ["", "ftp://x", "file:///etc", "https://u:p@host", "https://host/?a=1", "not a url"]) {
+    const e = assertThrows(() => forgejoRemote(url), InvalidSyncInputError);
+    assert(!e.message.includes("u:p"));
+  }
+});
+
+Deno.test("file remotes are refused in production", async () => {
+  for (const name of ["NODE_ENV", "ENVIRONMENT"]) {
+    await withEnv({ [name]: "production" }, async () => {
+      const { ctx, spawns } = fileContext("/h", "/h");
+      await assertRejects(
+        () => runGit({ op: "count-objects", gitDir: "/j" }, ctx),
+        InvalidSyncInputError,
+        "production"
+      );
+      assertEquals(spawns, []);
+    });
+  }
+});
+
+Deno.test("branch rules are told apart from a lost lease", () => {
+  for (const line of [
+    "remote: error: GH006: Protected branch update failed for refs/heads/main.",
+    "remote: error: GH013: Repository rule violations found for refs/heads/main.",
+    "remote: Forgejo: Not allowed to push to protected branch main"
+  ]) {
+    const stderr = `${line}\n ! [remote rejected] a -> main (pre-receive hook declined)\nerror: failed to push some refs`;
+    assertEquals(classifyGitStderr("push", stderr)?.kind, "protected_branch");
+    assertEquals(classifyGitStderr("fetch", stderr), null);
+  }
+  assertEquals(classifyGitStderr("push", " ! [rejected] a -> main (stale info)")?.kind, "lease_rejected");
+  // Mentioning the code somewhere else is not a verdict.
+  assertEquals(classifyGitStderr("push", "remote: see GH006: docs"), null);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Seeding primitives
+// ---------------------------------------------------------------------------------------------
+
+Deno.test({
+  name: "real git: seeding primitives on a remote whose default branch is not main",
+  ignore: SKIP_REAL_GIT,
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      const [a, b, c] = await makeRemote(dir, GOOD_REPO, [
+        { "f.txt": "1\n2\n3\n4\n5\n" },
+        { "f.txt": "1\n2\n3\n4\nfive\n" },
+        { "f.txt": "1\n2\n3\n4\nFIVE\n" }
+      ]);
+      const bare = remotePath(dir, GOOD_REPO);
+      await fixtureGit(["--git-dir", bare, "branch", "-m", "trunk"], { cwd: dir });
+      // Decoys that ls-remote's tail matching also prints.
+      await fixtureGit(["--git-dir", bare, "update-ref", "refs/heads/x/HEAD", a], { cwd: dir });
+      await fixtureGit(["--git-dir", bare, "update-ref", "refs/heads/x/refs/heads/import/a", a], { cwd: dir });
+      const gitDir = `${dir}/job.git`;
+      const { ctx, spawns } = fileContext(dir, dir);
+      await runGitChecked({ op: "init", gitDir }, ctx);
+
+      assertEquals(await lsRemoteDefaultBranch({ gitDir, repo: GOOD_REPO }, ctx), { branch: "trunk", sha: c });
+      const target = { kind: "branch" as const, branch: "trunk", trackingRef: "refs/remotes/target/default" };
+      await runGitChecked({ op: "fetch", gitDir, repo: GOOD_REPO, target }, ctx);
+      assert(!spawns.at(-1)!.some((arg) => arg.startsWith("--depth")));
+
+      assertEquals(await revParse(gitDir, c, "commit", ctx), c);
+      assertEquals(
+        await revParse(gitDir, c, "tree", ctx),
+        await fixtureGit(["--git-dir", bare, "rev-parse", `${c}^{tree}`], { cwd: dir })
+      );
+      await assertRejects(() => revParse(gitDir, "f".repeat(40), "tree", ctx), GitSyncError);
+      assertEquals(await isAncestor(gitDir, a, c, ctx), true);
+      assertEquals(await isAncestor(gitDir, c, a, ctx), false);
+      await assertRejects(() => isAncestor(gitDir, "f".repeat(40), c, ctx), GitSyncError);
+      assertEquals(await revListCount(gitDir, c, undefined, ctx), 3);
+      assertEquals(await revListCount(gitDir, c, a, ctx), 2);
+
+      const tree = await revParse(gitDir, a, "tree", ctx);
+      const top = await runGitChecked({ op: "cat-file", gitDir, object: b, mode: "commit" }, ctx);
+      assertStringIncludes(text(top.stdout), a);
+      const commit = {
+        gitDir,
+        tree,
+        parents: [a, b],
+        message: "m\n",
+        identity: { name: "n", email: "e@x" },
+        date: "1700000000 +0000"
+      };
+      const made = await commitTree(commit, ctx);
+      assertEquals(await commitTree(commit, ctx), made);
+
+      // b and c change the same line; a against b is a one-sided change.
+      assertEquals(await mergeTreeWriteTree(gitDir, { mergeBase: a, ours: b, theirs: c }, ctx), null);
+      assertEquals(
+        await mergeTreeWriteTree(gitDir, { mergeBase: a, ours: a, theirs: c }, ctx),
+        await revParse(gitDir, c, "tree", ctx)
+      );
+      await assertRejects(
+        () => mergeTreeWriteTree(gitDir, { mergeBase: "f".repeat(40), ours: a, theirs: c }, ctx),
+        GitSyncError
+      );
+
+      const push = { gitDir, repo: GOOD_REPO, commit: made, branch: "import/a", branchKind: "transition" as const };
+      assertEquals(
+        await lsRemote({ gitDir, repo: GOOD_REPO, branch: "import/a", branchKind: "transition" }, ctx),
+        null
+      );
+      await pushRef({ ...push, expect: null }, ctx);
+      assertEquals(await lsRemote({ gitDir, repo: GOOD_REPO, branch: "import/a", branchKind: "transition" }, ctx), {
+        sha: made
+      });
+      const e = await assertRejects(() => pushRef({ ...push, commit: c, expect: null }, ctx), GitSyncError);
+      assertEquals(e.kind, "lease_rejected");
+      await assertRejects(() => pushRef({ ...push, branch: "trunk", expect: c }, ctx), InvalidSyncInputError);
+
+      await fixtureGit(["init", "-q", "--bare", remotePath(dir, "org/empty")], { cwd: dir });
+      assertEquals(await lsRemoteDefaultBranch({ gitDir, repo: "org/empty" }, ctx), null);
+    });
+  }
+});

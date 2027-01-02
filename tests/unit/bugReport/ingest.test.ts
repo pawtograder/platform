@@ -136,6 +136,21 @@ describe("fetch ingest", () => {
     }
   });
 
+  it("taints the default branch of a repository head, so a report redacts it", async () => {
+    routes.push([
+      "/functions/v1/repository-head-info",
+      json({ repositories: [{ repository_id: 1, default_branch: "zorvik-late-work", is_github_ready: true }] })
+    ]);
+    const ingest = ingestModule.startIngest({ getSessionUser: noSession });
+    try {
+      await supabaseClient().functions.invoke("repository-head-info", { body: {} });
+      await ingest.idle();
+      expect(getTaintSet().has("zorvik-late-work")).toBe(true);
+    } finally {
+      ingest.stop();
+    }
+  });
+
   it("taints every string of an unclassified key conservatively, except structural ones", async () => {
     const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
     routes.push([

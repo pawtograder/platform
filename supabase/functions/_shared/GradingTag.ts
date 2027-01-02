@@ -5,14 +5,55 @@
  * so both `autograder-create-submission` (via the run's OIDC `ref` claim) and
  * `regrade_backfill_staged_result` (via `submissions.staged_generation`) bind the preview result
  * to the exact reservation generation that dispatched it.
+ *
+ * A group split's staff-triggered grading is dispatched on
+ * `refs/tags/pawtograder-seed/<seed job id>/<dispatch generation>/<sha>`, which binds the run to
+ * one `repository_seed_jobs` dispatch in the same way.
  */
 
 import { GRADE_WORKFLOW_PATH } from "./syncConflictGuard.ts";
 
-export type GradingTagRef = { kind: "submit" } | { kind: "preview"; generation: number };
+export type SeedTagRef = { kind: "seed"; jobId: number; generation: number };
+
+export type GradingTagRef = { kind: "submit" } | { kind: "preview"; generation: number } | SeedTagRef;
 
 export function gradingTagForSha(sha: string, tagRef: GradingTagRef = { kind: "submit" }): string {
-  return tagRef.kind === "preview" ? `pawtograder-preview/${tagRef.generation}/${sha}` : `pawtograder-submit/${sha}`;
+  switch (tagRef.kind) {
+    case "preview":
+      return `pawtograder-preview/${tagRef.generation}/${sha}`;
+    case "seed":
+      if (!isPositiveId(tagRef.jobId) || !isPositiveId(tagRef.generation) || !FULL_SHA.test(sha)) {
+        throw new Error(`Not a seed grading tag: job ${tagRef.jobId}, generation ${tagRef.generation}, commit ${sha}`);
+      }
+      return `pawtograder-seed/${tagRef.jobId}/${tagRef.generation}/${sha}`;
+    default:
+      return `pawtograder-submit/${sha}`;
+  }
+}
+
+const FULL_SHA = /^[0-9a-f]{40}$/i;
+const isPositiveId = (value: number) => Number.isSafeInteger(value) && value > 0;
+
+/** Decimal digits without a leading zero, so that one tag name has one reading. */
+const SEED_TAG = /^(?:refs\/tags\/)?pawtograder-seed\/([1-9]\d*)\/([1-9]\d*)\/([0-9a-f]{40})$/i;
+
+/**
+ * Reads a seed grading tag, as a full ref (`refs/tags/pawtograder-seed/...`) or as the bare tag name that GitHub's
+ * `head_branch` and Forgejo's `prettyref` carry. Null for any other ref, including a malformed seed tag, which
+ * `isSeedTagRef` still recognizes.
+ */
+export function parseGradingTagRef(ref: string | null | undefined): (SeedTagRef & { sha: string }) | null {
+  const match = (ref ?? "").match(SEED_TAG);
+  if (!match) return null;
+  const jobId = Number(match[1]);
+  const generation = Number(match[2]);
+  if (!isPositiveId(jobId) || !isPositiveId(generation)) return null;
+  return { kind: "seed", jobId, generation, sha: match[3].toLowerCase() };
+}
+
+/** Whether a full ref is in the seed tag namespace, well formed or not. A malformed one must be refused, not ignored. */
+export function isSeedTagRef(ref: string | null | undefined): boolean {
+  return /^refs\/tags\/pawtograder-seed(\/|$)/i.test(ref ?? "");
 }
 
 export function parsePreviewTagRef(ref: string | null | undefined): { isPreview: boolean; generation: number | null } {
@@ -36,6 +77,14 @@ export function markPreDispatchError<T>(err: T): T {
     (err as Record<symbol, unknown>)[PRE_DISPATCH_ERROR] = true;
   }
   return err;
+}
+
+/** Throws a pre-dispatch error once `signal` is aborted. Called right before a request that has to be given up then. */
+export function assertDispatchNotAborted(signal: AbortSignal | undefined): void {
+  if (!signal?.aborted) return;
+  throw markPreDispatchError(
+    new Error("The grading dispatch was aborted before it was sent", { cause: signal.reason })
+  );
 }
 
 export function isPreDispatchError(err: unknown): boolean {
@@ -89,28 +138,56 @@ const PREVIEW_HEAD_BRANCH = /^(?:refs\/tags\/)?pawtograder-preview\/(\d+)\/([0-9
  * Not bound to one run or attempt: a failed earlier attempt of the same dispatched run, reported
  * late, ends the reservation for that generation too.
  */
-export function previewRunFailure(run: {
+export function previewRunFailure(
+  run: CompletedRun
+): { generation: number; sha: string; reason: string; runUrl: string | null } | null {
+  if (!isFailedGradingDispatch(run)) return null;
+  const match = (run.head_branch ?? "").match(PREVIEW_HEAD_BRANCH);
+  if (!match || !run.head_sha) return null;
+  const generation = Number.parseInt(match[1], 10);
+  if (!isPositiveId(generation)) return null;
+  if (match[2].toLowerCase() !== run.head_sha.toLowerCase()) return null;
+  return {
+    generation,
+    sha: run.head_sha,
+    reason: `The preview's grading workflow ended with "${conclusionText(run)}" before it reported a result.`,
+    runUrl: run.html_url ?? null
+  };
+}
+
+/**
+ * The same for a seed grading tag, as `seed_fail_workflow_run` arguments. Postgres ignores the report once the run
+ * has claimed the dispatch, because autograder-create-submission then reports how it ended.
+ */
+export function seedRunFailure(
+  run: CompletedRun
+): { jobId: number; generation: number; sha: string; reason: string } | null {
+  if (!isFailedGradingDispatch(run)) return null;
+  const tag = parseGradingTagRef(run.head_branch);
+  if (!tag || tag.sha !== run.head_sha?.toLowerCase()) return null;
+  return {
+    jobId: tag.jobId,
+    generation: tag.generation,
+    sha: tag.sha,
+    reason: `The grading workflow ended with "${conclusionText(run)}" before it started a submission.`
+  };
+}
+
+/** The fields of GitHub's `workflow_run` that say what a run was and how it ended. */
+type CompletedRun = {
   head_branch?: string | null;
   head_sha?: string | null;
   conclusion?: string | null;
   html_url?: string | null;
   path?: string | null;
   event?: string | null;
-}): { generation: number; sha: string; reason: string; runUrl: string | null } | null {
-  if (!run.conclusion || !FAILED_RUN_CONCLUSIONS.has(run.conclusion)) return null;
-  if (run.event !== "workflow_dispatch") return null;
+};
+
+const conclusionText = (run: CompletedRun) => (run.conclusion ?? "").replace(/_/g, " ");
+
+function isFailedGradingDispatch(run: CompletedRun): boolean {
+  if (!run.conclusion || !FAILED_RUN_CONCLUSIONS.has(run.conclusion)) return false;
+  if (run.event !== "workflow_dispatch") return false;
   // GitHub reports the workflow file's path, sometimes followed by "@<ref>".
-  if ((run.path ?? "").split("@")[0] !== GRADE_WORKFLOW_PATH) return null;
-  const match = (run.head_branch ?? "").match(PREVIEW_HEAD_BRANCH);
-  if (!match || !run.head_sha) return null;
-  const generation = Number.parseInt(match[1], 10);
-  if (!Number.isSafeInteger(generation) || generation <= 0) return null;
-  if (match[2].toLowerCase() !== run.head_sha.toLowerCase()) return null;
-  const how = run.conclusion.replace(/_/g, " ");
-  return {
-    generation,
-    sha: run.head_sha,
-    reason: `The preview's grading workflow ended with "${how}" before it reported a result.`,
-    runUrl: run.html_url ?? null
-  };
+  return (run.path ?? "").split("@")[0] === GRADE_WORKFLOW_PATH;
 }

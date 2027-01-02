@@ -497,9 +497,10 @@ Deno.test("index.ts routes pre-insert guard, reloaded validation, and catch clea
   );
 
   const reloadValidation = source.indexOf("validateReloadedAutograderConfig(config,");
-  const activateRpc = source.indexOf('"complete_submission_ingestion_lease"', reloadValidation);
+  // completeIngestion ends the lease of a group split's run or any other, and activates its submission.
+  const activation = source.indexOf("await completeIngestion(", reloadValidation);
   assert(
-    reloadValidation >= 0 && activateRpc > reloadValidation,
+    reloadValidation >= 0 && activation > reloadValidation,
     "reloaded config validation must precede submission activation"
   );
   assert(

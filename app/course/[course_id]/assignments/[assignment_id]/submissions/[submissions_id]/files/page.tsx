@@ -47,6 +47,7 @@ import {
   useRubricWithParts
 } from "@/hooks/useAssignment";
 import { artifactCheckMessage } from "@/lib/artifactCheckMessage";
+import { useIsSubmissionGroupArchived } from "@/hooks/useArchivedAssignmentGroups";
 import { useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
 import { useGradingPermissions } from "@/hooks/useGradingPermissions";
 import { generateSimpleDiff } from "@/lib/diffUtils";
@@ -562,6 +563,7 @@ function ArtifactCommentsForm({
   const isGraderOrInstructor = useIsGraderOrInstructor();
   const { isLockedByRelease } = useGradingPermissions();
   const lockedByRelease = isLockedByRelease(releasedForWrite);
+  const isGroupArchived = useIsSubmissionGroupArchived();
   const [eventuallyVisible, setEventuallyVisible] = useState(true);
   const submissionController = useSubmissionController();
 
@@ -602,8 +604,9 @@ function ArtifactCommentsForm({
     ]
   );
 
-  // Staff without release_grades can't comment on a released review (#1010).
-  if (lockedByRelease) {
+  // Staff without release_grades can't comment on a released review (#1010), and nobody can on an
+  // archived group's submission (#1278).
+  if (lockedByRelease || isGroupArchived) {
     return null;
   }
   // Staff comment only on a review they can write: the one they are assigned to, or a writable
@@ -657,6 +660,7 @@ function ArtifactCheckPopover({
   const finalSubmissionReviewId = reviewContext?.id ?? effectiveSubmissionReviewId;
   const releasedForWrite = finalSubmissionReviewId === reviewContext?.id ? Boolean(reviewContext?.released) : true;
   const { isLockedByRelease } = useGradingPermissions();
+  const isGroupArchived = useIsSubmissionGroupArchived();
   const lockedByRelease = isLockedByRelease(releasedForWrite);
   const rubric = useRubricWithParts(reviewContext?.rubric_id);
   const rubricCriteria = useRubricCriteriaByRubric(rubric?.id);
@@ -726,7 +730,7 @@ function ArtifactCheckPopover({
     setIsOpen(false);
     setSelectedCheckOption(null);
     setSelectedSubOption(null);
-  }, [finalSubmissionReviewId, lockedByRelease]);
+  }, [finalSubmissionReviewId, lockedByRelease, isGroupArchived]);
 
   // Filter criteria that have annotation checks targeting artifacts
   const criteriaWithArtifactAnnotationChecks = useMemo(() => {
@@ -808,7 +812,7 @@ function ArtifactCheckPopover({
   }
 
   // Staff without release_grades can't annotate a released review (#1010).
-  if (lockedByRelease) {
+  if (lockedByRelease || isGroupArchived) {
     return null;
   }
 

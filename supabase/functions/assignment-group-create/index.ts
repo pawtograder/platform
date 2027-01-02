@@ -82,12 +82,13 @@ async function createAutograderGroup(req: Request, scope: Sentry.Scope): Promise
     throw new IllegalArgumentError("You are already in a group for this assignment");
   }
 
-  //Validate that the group has a unique name for this assignment
+  //Validate that no active group for this assignment has the name. An archived group's name can be used again.
   const { data: existingAssignmentGroupWithSameName } = await adminSupabase
     .from("assignment_groups")
     .select("*")
     .eq("assignment_id", assignment_id)
-    .eq("name", trimmedName);
+    .eq("name", trimmedName)
+    .is("archived_at", null);
   if (existingAssignmentGroupWithSameName && existingAssignmentGroupWithSameName.length > 0) {
     scope.setTag("existing_group_id", existingAssignmentGroupWithSameName[0].id.toString());
     throw new IllegalArgumentError("A group with this name already exists for this assignment");
@@ -151,7 +152,8 @@ async function createAutograderGroup(req: Request, scope: Sentry.Scope): Promise
     const { data: assignmentGroups, error: assignmentGroupsError } = await adminSupabase
       .from("assignment_groups")
       .select("id, name")
-      .eq("assignment_id", assignment_id);
+      .eq("assignment_id", assignment_id)
+      .is("archived_at", null);
     if (assignmentGroupsError) {
       console.error(assignmentGroupsError);
       Sentry.captureException(assignmentGroupsError, scope);
@@ -185,7 +187,7 @@ async function createAutograderGroup(req: Request, scope: Sentry.Scope): Promise
       assignment_id: assignment_id,
       class_id: course_id
     })
-    .select("id")
+    .select("id, repo_slug")
     .single();
   scope.setTag("new_group_id", newGroup?.id?.toString() || "unknown");
   if (newGroupError) {
@@ -206,7 +208,8 @@ async function createAutograderGroup(req: Request, scope: Sentry.Scope): Promise
     profile_id: profile_id,
     assignment_id: assignment_id,
     class_id: course_id,
-    added_by: profile_id
+    added_by: profile_id,
+    added_by_user_id: user.id
   });
   if (enrollmentError) {
     console.error(enrollmentError);
@@ -242,23 +245,6 @@ async function createAutograderGroup(req: Request, scope: Sentry.Scope): Promise
   console.log(
     `Created group ${newGroup.id} for ${trimmedName} in assignment ${assignment_id}, initial member ${profile_id}, invitations sent to ${invitees.join(", ")}`
   );
-  //Deactivate any individual submissions for this assignment for this student
-  const { error: deactivateError } = await adminSupabase
-    .from("submissions")
-    .update({
-      is_active: false
-    })
-    .eq("assignment_id", assignment_id)
-    .eq("is_active", true)
-    .eq("profile_id", profile_id);
-  if (deactivateError) {
-    console.error(deactivateError);
-    Sentry.captureException(deactivateError, scope);
-    throw new UserVisibleError(
-      "Your group was created, but we could not update your earlier submissions. Contact your instructor so they can fix your account state."
-    );
-  }
-
   //Enqueue async repo creation for the group, unless this assignment never provisions one or has nothing to create it
   //from. The group is what the student asked for, so a missing handout must not fail it.
   let repoStrategy;
@@ -275,9 +261,8 @@ async function createAutograderGroup(req: Request, scope: Sentry.Scope): Promise
     scope.setTag("repo_creation_skipped", repoStrategy.reason);
     console.log(`No repository queued for group ${newGroup.id}: ${repoStrategy.reason}`);
   } else {
-    //Sanitize the group-name component the same way every other repo-name derivation does, or this group's repository
-    //is named differently here than in github-user-sync and assignment-create-all-repos
-    const repoName = `${profile.classes!.slug}-${assignment.slug}-group-${sanitizeRepoNameComponent(trimmedName)}`;
+    //The database chose the slug. It can differ from the sanitized name when an archived group's repository has that name.
+    const repoName = `${profile.classes!.slug}-${assignment.slug}-group-${newGroup.repo_slug}`;
     scope.setTag("repo_name", repoName);
     scope.setTag("repo_org", profile.classes!.github_org!);
 

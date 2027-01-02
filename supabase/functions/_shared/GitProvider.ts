@@ -20,6 +20,7 @@ import * as github from "./GitHubWrapper.ts";
  */
 export interface GitProvider {
   createRepo: typeof github.createRepo;
+  createRepoWithProvenance: typeof github.createRepoWithProvenance;
   syncRepoPermissions: typeof github.syncRepoPermissions;
   /** Runs the repository's grade.yml at `sha`. */
   startGrading(repository: string, sha: string, scope?: Sentry.Scope, tagRef?: GradingTagRef): Promise<unknown>;
@@ -28,6 +29,7 @@ export interface GitProvider {
 
 const gitHubProvider: GitProvider = {
   createRepo: github.createRepo,
+  createRepoWithProvenance: github.createRepoWithProvenance,
   syncRepoPermissions: github.syncRepoPermissions,
   startGrading: (repository, sha, scope, tagRef) => github.triggerWorkflow(repository, sha, "grade.yml", scope, tagRef),
   cloneRepository: github.cloneRepository

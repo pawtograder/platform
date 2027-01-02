@@ -49,7 +49,10 @@ function fakeSupabase(rows: Rows) {
     return q;
   };
   const client = {
+    // The repository's lease is free.
+    rpc: () => Promise.resolve({ data: true, error: null }),
     from(table: string) {
+      if (table === "assignment_groups_members") return chain(table, () => null);
       if (table === "user_roles") return chain(table, () => rows.role ?? null);
       if (table === "git_accounts") return chain(table, () => rows.account ?? null);
       // No archive of an earlier repo by this name is pending (existingRepositoryRow checks, #1398).
@@ -90,7 +93,8 @@ function stubOps(write = true) {
   const ops: RepoOps = {
     ensureOrg: (_cfg, org) => (calls.push(`org ${org}`), Promise.resolve()),
     ensureRepoFromTemplate: (_cfg, template, owner, name) => (
-      calls.push(`generate ${template} -> ${owner}/${name}`), Promise.resolve()
+      calls.push(`generate ${template} -> ${owner}/${name}`),
+      Promise.resolve({ created: false, headSha: null, verifiedHandoutSha: null })
     ),
     grantWrite: (_cfg, repository, login) => (calls.push(`write ${repository} ${login}`), Promise.resolve(write))
   };

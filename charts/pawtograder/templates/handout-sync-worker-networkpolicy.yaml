@@ -9,6 +9,7 @@ reach exactly:
   DNS     kube-dns, port 53
   Kong    this release's Kong pods, for PostgREST (SUPABASE_URL)
   Redis   the Redis behind REDIS_URL (in-release or the shared one)
+  Forgejo this release's Forgejo pods, HTTP port (only with forgejo.enabled)
   GitHub  HTTPS, port 443
 
 and on 443 only to PUBLIC addresses. "Outside the cluster" is not enough: the
@@ -40,7 +41,7 @@ Two forms, never both:
       union, so the plain policy is NOT rendered alongside it: its wide 443
       rule would cancel the narrowing.
 
-Kong and Redis are matched on pod labels and the POD port, not the Service
+Kong, Redis and Forgejo are matched on pod labels and the POD port, not the Service
 port: both Cilium and Calico evaluate egress after the ClusterIP is translated
 to a pod address.
 */ -}}
@@ -68,6 +69,8 @@ to a pod address.
 {{- end }}
 {{- $kongLabels := include "pawtograder.componentSelectorLabels" (dict "ctx" . "component" "kong") | fromYaml -}}
 {{- $workerLabels := include "pawtograder.componentSelectorLabels" (dict "ctx" . "component" "handout-sync-worker") | fromYaml -}}
+{{- /* Both labels: the name alone would admit another release's Forgejo. */ -}}
+{{- $forgejoLabels := dict "app.kubernetes.io/name" "forgejo" "app.kubernetes.io/instance" .Release.Name -}}
 {{- /* Not values: see the header. IPv4 and IPv6 private, CGNAT, link-local,
        loopback and (v6) unique-local ranges. */ -}}
 {{- $privateV4 := list "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "100.64.0.0/10" "169.254.0.0/16" "127.0.0.0/8" -}}
@@ -134,6 +137,14 @@ spec:
               {{- toYaml $redisLabels | nindent 14 }}
       ports:
         - { port: {{ $redisPort }}, protocol: TCP }
+    {{- end }}
+    {{- if .Values.forgejo.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- toYaml $forgejoLabels | nindent 14 }}
+      ports:
+        - { port: {{ include "pawtograder.forgejo.containerPort" . }}, protocol: TCP }
     {{- end }}
     # GitHub (and Upstash or an external Sentry when used), by elimination:
     # public addresses only. An ipBlock's `except` must lie inside its `cidr`,
@@ -386,6 +397,17 @@ spec:
       toPorts:
         - ports:
             - { port: {{ $redisPort | quote }}, protocol: TCP }
+    {{- end }}
+    {{- if .Values.forgejo.enabled }}
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ $ns }}
+            {{- range $k, $v := $forgejoLabels }}
+            {{ $k }}: {{ $v | quote }}
+            {{- end }}
+      toPorts:
+        - ports:
+            - { port: {{ include "pawtograder.forgejo.containerPort" . | quote }}, protocol: TCP }
     {{- end }}
     - toFQDNs:
         {{- range $ciliumFQDNs }}

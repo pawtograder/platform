@@ -24,3 +24,26 @@ export function sanitizeRepoNameComponent(raw: string): string {
   }
   return sanitized;
 }
+
+/**
+ * `archived-<timestamp>-<name>`, cut to the 100 characters GitHub and Forgejo allow in a repo name. A name that has to
+ * be cut ends in a hash of the whole original name, so two long names with the same beginning still differ when they
+ * are archived in the same millisecond. `disambiguator` goes last, for a retry when the name is already taken.
+ */
+export function cappedArchivedName(name: string, now: Date, disambiguator?: string): string {
+  const archived = `archived-${now.toISOString().replace(/[:.]/g, "-")}-${name}`;
+  const tail = disambiguator ? `-${disambiguator}` : "";
+  if (archived.length + tail.length <= 100) return archived + tail;
+  const suffix = `-${fnv1a(name.toLowerCase())}${tail}`;
+  return `${archived.slice(0, 100 - suffix.length)}${suffix}`;
+}
+
+/** 32-bit FNV-1a as 8 hex digits: a short, stable tag that tells cut names apart. Not for security. */
+function fnv1a(value: string): string {
+  let hash = 0x811c9dc5;
+  for (const byte of new TextEncoder().encode(value)) {
+    hash ^= byte;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}

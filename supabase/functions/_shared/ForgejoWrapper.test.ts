@@ -4,7 +4,7 @@
  *
  * Run from supabase/functions:  deno test --no-check --allow-env --allow-net _shared/ForgejoWrapper.test.ts
  */
-import { assert, assertEquals, assertRejects, assertThrows } from "jsr:@std/assert@^1";
+import { assert, assertEquals, assertRejects, assertStringIncludes, assertThrows } from "jsr:@std/assert@^1";
 import { isDefiniteDispatchRejection, isPreDispatchError } from "./GradingTag.ts";
 import {
   archivedRepoName,
@@ -12,23 +12,32 @@ import {
   changeFiles,
   coderTokenName,
   ArchiveTooLargeError,
+  checkForgejoWorkerConfig,
+  confirmRepoReaders,
   downloadArchive,
   ensureAccountForUser,
+  ensureGitWorkerTeam,
   ensureHandoutRepo,
   ensureOrg,
   ensureRepoFromTemplate,
   ensureStaffTeam,
   forgejoConfig,
   type ForgejoConfig,
+  forgejoWorkerConfig,
+  ForgejoStatusError,
   getCommit,
+  getDefaultBranchHead,
+  getForgejoWorkerAuth,
   grantTeamRepos,
   grantWrite,
   hasFileHistory,
   IDLE_TOKEN_MS,
   mintRepoToken,
+  pawtograderForgejoLogins,
   readFile,
   readFileEntry,
   removeCollaborator,
+  repoSizeAndArchived,
   REPLACED_TOKEN_GRACE_MS,
   repoPath,
   revokeAllCoderTokens,
@@ -39,6 +48,7 @@ import {
   syncTeamMembers,
   usernameFromEmail
 } from "./ForgejoWrapper.ts";
+import { RepositoryLeaseLostError } from "./repositoryGitLease.ts";
 
 const config: ForgejoConfig = { url: "https://git.example.edu", authorization: "Basic eA==", authSourceId: 3 };
 const user = { userId: "7d1c7c9e-0000-4000-8000-000000000001", email: "Alex.Kim@northeastern.edu", name: "Alex Kim" };
@@ -206,6 +216,15 @@ Deno.test("Forgejo errors keep the status and a known reason, never the response
       "user search failed: 502 unrecognized response"
     );
   });
+});
+
+Deno.test("getDefaultBranchHead: a repository that can't be read fails with its status", async () => {
+  for (const status of [404, 502]) {
+    await withForgejo([new Response("alex.kim", { status })], async () => {
+      const err = await assertRejects(() => getDefaultBranchHead(config, "org/repo"), ForgejoStatusError);
+      assertEquals([err.status, err.message.includes("alex.kim")], [status, false]);
+    });
+  }
 });
 
 Deno.test("ensureAccountForUser: a failed search is an error, not a reason to create", async () => {
@@ -1057,6 +1076,57 @@ Deno.test("startGrading: preview tag encodes generation and classifies dispatch 
   });
 });
 
+Deno.test("startGrading: a seed dispatches on its job's tag, and checks an existing one", async () => {
+  const sha = "27d062d99f8551af7be5e9ff7812241574198a0b";
+  const tag = `pawtograder-seed/12/3/${sha}`;
+  const seed = { kind: "seed", jobId: 12, generation: 3 } as const;
+  const done = () => new Response(null, { status: 204 });
+  await withForgejo([status(201), done()], async (calls) => {
+    await startGrading(config, "cs4535/hw1-alex.kim", sha, seed);
+    assertEquals(calls[0].body, { tag_name: tag, target: sha, message: "pawtograder submission" });
+    assertEquals(calls[1].body, { ref: tag });
+  });
+  await withForgejo([status(409), ok({ commit: { sha } }), done()], async (calls) => {
+    await startGrading(config, "cs4535/hw1-alex.kim", sha, seed);
+    assertEquals(calls[1].url, `https://git.example.edu/api/v1/repos/cs4535/hw1-alex.kim/tags/${tag}`);
+    assertEquals(calls[2].body, { ref: tag });
+  });
+  const other = () => ok({ commit: { sha: "1".repeat(40) } });
+  await withForgejo([status(409), other(), done(), status(409), other(), done()], async (calls) => {
+    const err = await assertRejects(() => startGrading(config, "cs4535/hw1-alex.kim", sha, seed));
+    assertEquals(isPreDispatchError(err), true);
+    assert(!calls.some((c) => c.url.endsWith("/dispatches")), "dispatched at the wrong commit");
+  });
+});
+
+Deno.test("startGrading: an abort before the dispatch is pre-dispatch, and one during it is uncertain", async () => {
+  const sha = "27d062d99f8551af7be5e9ff7812241574198a0b";
+  const seed = { kind: "seed", jobId: 12, generation: 3 } as const;
+  for (const [cutAt, sent, preDispatch] of [
+    [0, 0, true],
+    [1, 1, true],
+    [2, 2, false]
+  ] as const) {
+    const stop = new AbortController();
+    if (cutAt === 0) stop.abort(new Error("lease lost"));
+    let requests = 0;
+    const fetch = ((_input: unknown, init?: RequestInit) => {
+      if (++requests === cutAt) stop.abort(new Error("lease lost"));
+      // The tag's own answer arrives all the same.
+      return requests === 2 && init!.signal!.aborted
+        ? Promise.reject(init!.signal!.reason)
+        : Promise.resolve(status(201));
+    }) as typeof globalThis.fetch;
+    const err = await assertRejects(() =>
+      startGrading({ ...config, fetch, signal: stop.signal }, "cs4535/hw1-alex.kim", sha, seed)
+    );
+    assertEquals(
+      [requests, isPreDispatchError(err), isDefiniteDispatchRejection(err)],
+      [sent, preDispatch, preDispatch]
+    );
+  }
+});
+
 Deno.test("startGrading: reuses an existing tag at the commit, and replaces one at another commit", async () => {
   const sha = "27d062d99f8551af7be5e9ff7812241574198a0b";
   const tagUrl = `https://git.example.edu/api/v1/repos/cs4535/hw1-alex.kim/tags/pawtograder-submit/${sha}`;
@@ -1819,4 +1889,348 @@ Deno.test("hasFileHistory: checks commit history for a path across the full bran
       );
     }
   );
+});
+
+const envOf = (vars: Record<string, string>) => ({ get: (name: string) => vars[name] });
+
+Deno.test(
+  "FORGEJO_INTERNAL_URL carries API and archive requests, and never becomes the instance's identity",
+  async () => {
+    const internal = { ...config, internalUrl: "http://forgejo:3000" };
+    const set = forgejoConfig(
+      envOf({
+        FORGEJO_URL: "https://git.example.edu",
+        FORGEJO_INTERNAL_URL: "http://forgejo:3000/",
+        FORGEJO_ADMIN_USERNAME: "admin",
+        FORGEJO_ADMIN_PASSWORD: "pw",
+        FORGEJO_AUTH_SOURCE_ID: "3"
+      })
+    );
+    assertEquals([set?.url, set?.internalUrl], ["https://git.example.edu", "http://forgejo:3000"]);
+    await withForgejo([ok({ permission: "read" }), new Response("zip")], async (calls) => {
+      await getCommit(internal, "cs4535/hw1", "abc").catch(() => {});
+      await downloadArchive(internal, "cs4535/hw1", "abc", 1000);
+      for (const { url } of calls) assert(url.startsWith("http://forgejo:3000/api/v1/"), url);
+    });
+  }
+);
+
+Deno.test("getForgejoWorkerAuth: the worker's account, and the admin's only when asked for", () => {
+  const admin = { FORGEJO_ADMIN_USERNAME: "admin", FORGEJO_ADMIN_PASSWORD: "long-enough-pw" };
+  const worker = { FORGEJO_WORKER_USERNAME: "git", FORGEJO_WORKER_TOKEN: "tok" };
+  assertEquals(getForgejoWorkerAuth(envOf({ ...admin, ...worker })), { username: "git", secret: "tok" });
+  assertThrows(() => getForgejoWorkerAuth(envOf(admin)), Error, "has no Forgejo account");
+  assertThrows(() => getForgejoWorkerAuth(envOf({ ...admin, FORGEJO_WORKER_USERNAME: "git" })), Error, "or neither");
+  const fallback = { ...admin, FORGEJO_WORKER_USE_ADMIN: "true" };
+  assertEquals(getForgejoWorkerAuth(envOf(fallback)), { username: "admin", secret: "long-enough-pw" });
+  const short = { ...fallback, FORGEJO_ADMIN_PASSWORD: "elevenchars" };
+  const error = assertThrows(() => getForgejoWorkerAuth(envOf(short)), Error, "at least 12 characters");
+  assert(!error.message.includes("elevenchars"));
+});
+
+Deno.test("forgejoWorkerConfig: null without Forgejo, otherwise signed in as the worker", () => {
+  const worker = { FORGEJO_WORKER_USERNAME: "git", FORGEJO_WORKER_TOKEN: "tok" };
+  assertEquals(forgejoWorkerConfig(envOf(worker)), null);
+  assertEquals(
+    forgejoWorkerConfig(envOf({ ...worker, FORGEJO_URL: "https://git.example.edu/" }))?.authorization,
+    "Basic " + btoa("git:tok")
+  );
+});
+
+const worker = { FORGEJO_WORKER_USERNAME: "git", FORGEJO_WORKER_TOKEN: "tok" };
+
+Deno.test("forgejoWorkerConfig: plain HTTP only for a configured internal URL", () => {
+  const read = (vars: Record<string, string>) => forgejoWorkerConfig(envOf({ ...worker, ...vars }));
+  const httpOnly = { FORGEJO_URL: "http://git.example.edu" };
+  assertThrows(() => read(httpOnly), Error, "FORGEJO_URL must be an https URL");
+  assertThrows(() => read({ FORGEJO_URL: "git.example.edu" }), Error, "FORGEJO_URL must be an https URL");
+  assertEquals(read({ ...httpOnly, FORGEJO_INTERNAL_URL: "http://forgejo:3000/" })?.internalUrl, "http://forgejo:3000");
+  assertThrows(() => read({ ...httpOnly, FORGEJO_INTERNAL_URL: "ftp://forgejo" }), Error, "FORGEJO_INTERNAL_URL");
+});
+
+Deno.test("checkForgejoWorkerConfig: settings that are there must work", () => {
+  const url = { FORGEJO_URL: "https://git.example.edu" };
+  assertEquals(checkForgejoWorkerConfig(envOf(worker)), "off");
+  assertEquals(checkForgejoWorkerConfig(envOf(url)), "unconfigured");
+  assertEquals(checkForgejoWorkerConfig(envOf({ ...url, ...worker })), "ready");
+  assertThrows(() => checkForgejoWorkerConfig(envOf({ ...url, FORGEJO_WORKER_TOKEN: "t" })), Error, "or neither");
+  assertThrows(() => checkForgejoWorkerConfig(envOf({ ...worker, FORGEJO_URL: "http://git" })), Error, "https URL");
+  const useAdmin = { ...url, FORGEJO_WORKER_USE_ADMIN: "true", FORGEJO_ADMIN_USERNAME: "admin" };
+  assertThrows(() => checkForgejoWorkerConfig(envOf(useAdmin)), Error, "admin credentials");
+  const short = { ...useAdmin, FORGEJO_ADMIN_PASSWORD: "elevenchars" };
+  const error = assertThrows(() => checkForgejoWorkerConfig(envOf(short)), Error, "at least 12 characters");
+  assert(!error.message.includes("elevenchars"));
+});
+
+Deno.test("pawtograderForgejoLogins: the configured accounts only", () => {
+  assertEquals(pawtograderForgejoLogins(envOf({})), []);
+  assertEquals(pawtograderForgejoLogins(envOf({ FORGEJO_ADMIN_USERNAME: "a", FORGEJO_WORKER_USERNAME: "w" })), [
+    "a",
+    "w"
+  ]);
+});
+
+const generated = (madeTree: unknown, handoutTree: unknown) => [
+  ok({}, 201),
+  ok({ empty: false, default_branch: "main" }),
+  ok({ commit: { id: "base-sha" } }),
+  ok({ empty: false, default_branch: "main" }),
+  ok({ commit: { id: "handout-sha" } }),
+  ok(madeTree),
+  ok(handoutTree)
+];
+const topLevel = (sha: string) => ({ tree: [{ path: "a.txt", mode: "100644", type: "blob", sha }], truncated: false });
+
+Deno.test("ensureRepoFromTemplate: verifies only a repo it created, by its top-level entries", async () => {
+  const ensure = () => ensureRepoFromTemplate(config, "cs4535/hw1-handout", "cs4535", "hw1-alex.kim");
+  await withForgejo(generated(topLevel("1"), topLevel("1")), async () => {
+    assertEquals(await ensure(), { created: true, headSha: "base-sha", verifiedHandoutSha: "handout-sha" });
+  });
+  await withForgejo(generated(topLevel("1"), topLevel("2")), async () => {
+    assertEquals(await ensure(), { created: true, headSha: "base-sha", verifiedHandoutSha: null });
+  });
+  await withForgejo([new Response("{}", { status: 409 })], async (calls) => {
+    assertEquals(await ensure(), { created: false, headSha: null, verifiedHandoutSha: null });
+    assertEquals(calls.length, 1);
+  });
+  // The repo was made, so a lookup that fails leaves its origin unknown instead of failing the pass.
+  await withForgejo([ok({}, 201), new Response("{}", { status: 500 })], async () => {
+    assertEquals(await ensure(), { created: true, headSha: null, verifiedHandoutSha: null });
+  });
+});
+
+/** A listing: one page, then the empty one that ends it. */
+const listed = (items: unknown[]) => (items.length ? [ok(items), ok([])] : [ok([])]);
+const workerTeam = {
+  id: 12,
+  name: "pawtograder-git-worker",
+  permission: "write",
+  includes_all_repositories: true,
+  can_create_org_repo: false,
+  units_map: { "repo.code": "write", "repo.pulls": "write", "repo.actions": "write" }
+};
+
+Deno.test("ensureGitWorkerTeam: creates the team for every repo, with the worker as a member", async () => {
+  const none = new Response(null, { status: 204 });
+  await withForgejo(
+    [...listed([]), ok(workerTeam, 201), ...listed([]), none, ...listed([{ login: "git" }])],
+    async (calls) => {
+      assertEquals(await ensureGitWorkerTeam(config, "cs4535", "git"), 12);
+      const body = calls.find((c) => c.method === "POST")!.body!;
+      assertEquals(
+        [body.name, body.permission, body.includes_all_repositories],
+        ["pawtograder-git-worker", "write", true]
+      );
+      assertEquals(body.units_map, workerTeam.units_map, "dispatching grade.yml needs repo.actions");
+      assertEquals(
+        calls.filter((c) => c.method !== "GET").map((c) => `${c.method} ${new URL(c.url).pathname}`),
+        ["POST /api/v1/orgs/cs4535/teams", "PUT /api/v1/teams/12/members/git"]
+      );
+    }
+  );
+});
+
+Deno.test(
+  "ensureGitWorkerTeam: repairs changed settings, touches no other team, and needs the account to exist",
+  async () => {
+    const staff = { ...workerTeam, id: 7, name: "cs4535-staff" };
+    const narrowed = { ...workerTeam, includes_all_repositories: false };
+    // Made before the worker dispatched grading.
+    const withoutActions = { ...workerTeam, units_map: { "repo.code": "write", "repo.pulls": "write" } };
+    const member = [{ login: "git" }];
+    for (const [team, writes] of [
+      [narrowed, ["PATCH /api/v1/teams/12"]],
+      [withoutActions, ["PATCH /api/v1/teams/12"]],
+      [workerTeam, []]
+    ] as const) {
+      await withForgejo(
+        [...listed([staff, team]), ...(writes.length ? [ok(workerTeam)] : []), ...listed(member), ...listed(member)],
+        async (calls) => {
+          await ensureGitWorkerTeam(config, "cs4535", "git");
+          assertEquals(
+            calls.filter((c) => c.method !== "GET").map((c) => `${c.method} ${new URL(c.url).pathname}`),
+            [...writes]
+          );
+        }
+      );
+    }
+    await withForgejo(
+      [...listed([workerTeam]), ...listed([]), new Response("{}", { status: 404 }), ...listed([])],
+      async () => {
+        await assertRejects(() => ensureGitWorkerTeam(config, "cs4535", "git"), Error, "doesn't exist");
+      }
+    );
+  }
+);
+
+/** An account is given by its login, whose id is always the same, or with the id of whoever has the login now. */
+type FakeAccount = string | { login: string; id: number };
+const idOf = (login: string) => [...login.toLowerCase()].reduce((id, char) => id * 31 + char.charCodeAt(0), 7) % 1e9;
+const account = (who: FakeAccount) => (typeof who === "string" ? { login: who, id: idOf(who) } : who);
+const reader = (login: string) => ({ login, accountId: String(idOf(login)) });
+
+type FakeRepo = {
+  private?: boolean;
+  internal?: boolean;
+  collaborators: FakeAccount[];
+  teams?: { id: number; name: string; permission?: string; members?: FakeAccount[] }[];
+  /** Forgejo's accounts. Unset, every login has its own. */
+  accounts?: FakeAccount[];
+  /** Whether a removal takes effect. Forgejo answers 204 either way. */
+  removes?: boolean;
+  /** A path suffix that answers 500. */
+  broken?: string;
+  /** What Forgejo answers for a team without `members`, whose members the caller can't see. */
+  hiddenStatus?: number;
+};
+
+/** Forgejo with one repo, answering by path. */
+function fakeForgejo(repo: FakeRepo) {
+  const removed: string[] = [];
+  const list = (items: unknown[]) =>
+    new Response(JSON.stringify(items), { headers: { "X-Total-Count": String(items.length) } });
+  const answer = (method: string, path: string) => {
+    if (repo.broken && path.endsWith(repo.broken)) return new Response("", { status: 500 });
+    if (path === "/repos/cs4535/hw1") return ok({ private: repo.private ?? true, internal: repo.internal, size: 2048 });
+    if (path === "/repos/cs4535/hw1/collaborators") return list(repo.collaborators.map(account));
+    if (path === "/repos/cs4535/hw1/teams") return list(repo.teams ?? []);
+    if (method === "DELETE") {
+      const login = path.split("/").pop()!;
+      removed.push(login);
+      if (repo.removes !== false) {
+        repo.collaborators = repo.collaborators.filter((c) => account(c).login !== login);
+      }
+      return new Response(null, { status: 204 });
+    }
+    const user = path.match(/^\/users\/([^/]+)$/)?.[1];
+    if (user) {
+      const found = repo.accounts ? repo.accounts.map(account).find((a) => a.login === user) : account(user);
+      return found ? ok(found) : new Response("", { status: 404 });
+    }
+    const members = repo.teams?.find((team) => path === `/teams/${team.id}/members`)?.members;
+    return members ? list(members.map(account)) : new Response("", { status: repo.hiddenStatus ?? 403 });
+  };
+  const forgejo: ForgejoConfig = {
+    ...config,
+    fetch: ((input: string, init?: RequestInit) =>
+      Promise.resolve(answer(init?.method ?? "GET", new URL(input).pathname.replace("/api/v1", "")))) as typeof fetch
+  };
+  return { forgejo, removed };
+}
+const trusted = { teams: ["cs4535-staff"], staff: [reader("Prof")], logins: ["git-worker"] };
+const approved = [reader("alice")];
+const confirm = (repo: FakeRepo) => confirmRepoReaders(fakeForgejo(repo).forgejo, "cs4535/hw1", approved, trusted);
+
+Deno.test("confirmRepoReaders: approved students, staff, owners and Pawtograder's accounts may read", async () => {
+  const repo: FakeRepo = {
+    collaborators: ["Alice", "git-worker"],
+    teams: [
+      { id: 1, name: "Owners", permission: "owner", members: ["root"] },
+      { id: 2, name: "CS4535-staff", permission: "write", members: ["prof"] },
+      { id: 3, name: "pawtograder-git-worker", permission: "write", members: ["git-worker"] }
+    ]
+  };
+  const { forgejo, removed } = fakeForgejo(repo);
+  await confirmRepoReaders(forgejo, "cs4535/hw1", approved, trusted);
+  assertEquals(removed, []);
+});
+
+Deno.test("confirmRepoReaders: removes a collaborator who wasn't approved, and fails if they are left", async () => {
+  const { forgejo, removed } = fakeForgejo({ collaborators: ["alice", "former"] });
+  await confirmRepoReaders(forgejo, "cs4535/hw1", approved, trusted);
+  assertEquals(removed, ["former"]);
+  await assertRejects(() => confirm({ collaborators: ["former"], removes: false }), Error, "weren't approved");
+});
+
+Deno.test("confirmRepoReaders: refuses access through a team, or a list that can't be read", async () => {
+  const collaborators = ["alice"];
+  const team = (name: string, members?: string[]) => ({ collaborators, teams: [{ id: 9, name, members }] });
+  await assertRejects(() => confirm(team("study-group")), Error, "isn't the class's staff");
+  await assertRejects(() => confirm(team("cs4535-staff", ["prof", "mallory"])), Error, "isn't on the class's staff");
+  await assertRejects(() => confirm({ collaborators, private: false }), Error, "not private");
+  await assertRejects(() => confirm({ collaborators, internal: true }), Error, "not private");
+  for (const broken of ["/hw1", "/collaborators", "/teams"]) {
+    await assertRejects(() => confirm({ collaborators, broken }), Error, "500");
+  }
+});
+
+for (const hiddenStatus of [401, 403, 404, 500]) {
+  Deno.test(`confirmRepoReaders: a team whose members answer ${hiddenStatus} is not trusted by its name`, async () => {
+    for (const name of ["cs4535-staff", "pawtograder-git-worker"]) {
+      const repo = { collaborators: ["alice"], teams: [{ id: 9, name }], hiddenStatus };
+      const e = await assertRejects(() => confirm(repo), Error);
+      assertStringIncludes(e.message, `The members of the Forgejo team ${name} could not be verified`);
+      assertStringIncludes(e.message, String(hiddenStatus));
+    }
+  });
+}
+
+Deno.test("confirmRepoReaders: a recorded login that is another account now is refused", async () => {
+  const taken = (login: string) => ({ login, id: 666 });
+  const staffTeam = (...members: FakeAccount[]) => [{ id: 9, name: "cs4535-staff", members }];
+  for (const repo of [
+    { collaborators: [taken("Alice")] },
+    { collaborators: ["alice", taken("prof")] },
+    { collaborators: ["alice"], teams: staffTeam(taken("prof")) }
+  ]) {
+    await assertRejects(() => confirm(repo), Error, "belongs to another account than the recorded one");
+  }
+  await confirm({ collaborators: ["Alice"], teams: staffTeam("PROF") });
+});
+
+Deno.test("confirmRepoReaders: an approved student who isn't a collaborator yet is looked up", async () => {
+  await confirm({ collaborators: [] });
+  const taken = { collaborators: [], accounts: [{ login: "alice", id: 666 }] };
+  await assertRejects(() => confirm(taken), Error, "belongs to another account than the recorded one");
+  await assertRejects(() => confirm({ collaborators: [], accounts: [] }), Error, "404");
+});
+
+Deno.test(
+  "confirmRepoReaders: an approved student without a recorded account id is refused before any call",
+  async () => {
+    const { forgejo } = fakeForgejo({ collaborators: ["alice"] });
+    const noCalls = { ...forgejo, fetch: () => Promise.reject(new Error("called Forgejo")) };
+    const unidentified = [{ login: "alice", accountId: null }];
+    await assertRejects(
+      () => confirmRepoReaders(noCalls, "cs4535/hw1", unidentified, trusted),
+      Error,
+      "no recorded id"
+    );
+  }
+);
+
+Deno.test("repoSizeAndArchived: what Forgejo reports, and an error without a size", async () => {
+  assertEquals(await repoSizeAndArchived(fakeForgejo({ collaborators: [] }).forgejo, "cs4535/hw1"), {
+    sizeKib: 2048,
+    archived: false
+  });
+  await withForgejo([ok({ size: 7, archived: true })], async () => {
+    assertEquals(await repoSizeAndArchived(config, "cs4535/hw1"), { sizeKib: 7, archived: true });
+  });
+  await withForgejo([ok({})], async () => {
+    await assertRejects(() => repoSizeAndArchived(config, "cs4535/hw1"), Error, "size");
+  });
+});
+
+Deno.test("a leased config: no call without the lease, and no success for a write that outlived it", async () => {
+  let held = true;
+  const lease = {
+    signal: new AbortController().signal,
+    assertHeld: () => {
+      if (!held) throw new RepositoryLeaseLostError(1);
+    }
+  };
+  let sent = 0;
+  const leased: ForgejoConfig = {
+    ...config,
+    lease,
+    fetch: (() => {
+      sent++;
+      held = false;
+      return Promise.resolve(new Response(null, { status: 204 }));
+    }) as typeof fetch
+  };
+  await assertRejects(() => grantWrite(leased, "cs4535/hw1", "alice"), RepositoryLeaseLostError);
+  await assertRejects(() => removeCollaborator(leased, "cs4535/hw1", "alice"), RepositoryLeaseLostError);
+  assertEquals(sent, 1);
 });

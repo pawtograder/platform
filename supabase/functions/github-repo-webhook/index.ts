@@ -17,6 +17,7 @@ import safeRegex from "npm:safe-regex@2";
 import { Buffer } from "node:buffer";
 import { CheckRunStatus } from "../_shared/FunctionTypes.d.ts";
 import {
+  getDefaultBranchHead,
   getDefaultBranchHeadSha,
   getFileFromRepo,
   getOctoKit,
@@ -59,14 +60,37 @@ import { classifyUnreadyRepoPush } from "../_shared/unreadyRepoPush.ts";
 import { sentryIdentity } from "../_shared/SentryContext.ts";
 import { serveWithSentryFlush } from "../_shared/SentryInit.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
+import { holdRepositoryLease, RepositoryLeaseLostError } from "../_shared/repositoryGitLease.ts";
+import {
+  confirmSyncMerge,
+  isPendingSyncPullRequest,
+  mergedSyncPullRequestUpdate,
+  type RecordedSyncPullRequest,
+  type SyncMergeEvidence
+} from "../_shared/syncPullRequestMerge.ts";
+import {
+  gitHubSeedPullRequests,
+  reconcileSeedPullRequest,
+  reconcileSeedPullRequestReopened,
+  reportSeedRunFailure,
+  seedPullRequestState
+} from "../_shared/seedWebhookReconcile.ts";
 import { isActiveOrgMembershipOf, isSelfDeparture } from "../_shared/orgInviteWindow.ts";
 import {
   acceptStudentRepoPush,
   assignmentHasRepository,
   findStudentRepository,
+  findSeedMergePush,
   fromGitHubPush,
   isDefaultBranchPush,
-  recordCommitCheckRun
+  isDirectSeedPush,
+  pushEventId,
+  recordCommitCheckRun,
+  recordSeedMergeBranchLeft,
+  recordSeedMergePush,
+  SEED_MERGE_CREATED_BY,
+  SEED_PUSH_CREATED_BY,
+  seedJobOfBranch
 } from "../_shared/RepoPush.ts";
 const eventHandler = createEventHandler({
   secret: Deno.env.get("GITHUB_WEBHOOK_SECRET") || "secret"
@@ -316,6 +340,7 @@ function gitHubPushDirectPush(payload: PushEvent, scope: Sentry.Scope): PushDire
     sha: payload.head_commit!.id,
     headCommitMessage: payload.head_commit!.message,
     pushedAt,
+    eventId: pushEventId(payload, pushedAt && !Number.isNaN(pushedAt.getTime()) ? pushedAt.toISOString() : null),
     getHeadSha: () => getDefaultBranchHeadSha(payload.repository.full_name, scope)
   };
 }
@@ -337,6 +362,50 @@ async function handlePushToStudentRepo(
 
   //Get the repo name from the payload
   const repoName = payload.repository.full_name;
+
+  // The merge of a seed's pull request puts another group's work on this branch. Whoever merged it didn't submit it: the
+  // seed job grades it, if the instructor asked for that. Before both paths below, because a squash can carry the
+  // `#submit` of a commit it holds. The commits still go into the history.
+  if (payload.ref === `refs/heads/${payload.repository.default_branch || "main"}`) {
+    const seedMerge = await findSeedMergePush(
+      adminSupabase,
+      push,
+      studentRepo.id,
+      async (repository, sha) => {
+        const circuit = await checkCircuitBreakerOpen(adminSupabase, repository.split("/")[0], undefined, scope);
+        // Thrown, as below: the delivery comes again once the circuit closes.
+        if (circuit.isOpen) {
+          throw new Error(
+            `Circuit breaker open for org ${repository.split("/")[0]}: can't tell whether ${repository}@${sha} merged ` +
+              `a seed pull request. Reason: ${circuit.reason || "Rate limit or error threshold exceeded"}`
+          );
+        }
+        return await gitHubSeedPullRequests(scope).listCommitPullRequests(repository, sha);
+      },
+      scope
+    );
+    // Only recording it settles the answer: a push back to the merge can be handled at the same time as the merge.
+    const isOriginalMerge = seedMerge !== null && (await recordSeedMergePush(adminSupabase, push, seedMerge, scope));
+    if (isOriginalMerge) {
+      for (const commit of payload.commits) {
+        await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope, SEED_MERGE_CREATED_BY);
+      }
+      scope.setTag("skipped_reason", "seed_pull_request_merge");
+      scope.setTag("seed_job_id", seedMerge.jobId.toString());
+      console.log(
+        `Not submitting ${repoName}@${payload.after}: it merged the pull request of seed job ${seedMerge.jobId}`
+      );
+      return;
+    }
+    // If this push moves the branch off such a merge, a later push back to it is the student's own.
+    await recordSeedMergeBranchLeft(adminSupabase, push, studentRepo.id, scope);
+  }
+
+  // The worker's own push of a seed goes on like any other push of the app. Only its commits are not recorded as pushes
+  // of the students, or a deadline regrade could take one for their latest work.
+  const createdBy = (await isDirectSeedPush(adminSupabase, push, studentRepo.id, scope))
+    ? SEED_PUSH_CREATED_BY
+    : undefined;
 
   // Push-mode zero-runner path: when an assignment is push-mode AND has no
   // autograder, a push needs no GitHub Actions run to package the code — we
@@ -382,7 +451,7 @@ async function handlePushToStudentRepo(
       // from the history that an autograded one keeps. Only the submission is restricted to the
       // default branch; the history is not.
       for (const commit of payload.commits) {
-        await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope);
+        await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope, createdBy);
       }
       return;
     }
@@ -526,7 +595,7 @@ async function handlePushToStudentRepo(
     // the circuit-breaker check below) and it is idempotent per (repository, sha), so a redelivery
     // re-runs it harmlessly.
     for (const commit of payload.commits) {
-      await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope);
+      await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope, createdBy);
     }
     // BEFORE the first GitHub call on this path. This branch clones the repo zipball and now
     // also resolves the repo head below, so it must respect the same circuit breaker as the
@@ -681,7 +750,7 @@ async function handlePushToStudentRepo(
       );
     }
 
-    await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope);
+    await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope, createdBy);
 
     // If the workflow file was deleted in this commit, skip triggering - the workflow would fail anyway
     const removedInCommit = commit.removed.includes(GRADER_WORKFLOW_PATH);
@@ -2118,6 +2187,8 @@ eventHandler.on("workflow_run", async ({ payload }: { payload: WorkflowRunEvent 
     { auth: REQUEST_SCOPED_AUTH_OPTIONS }
   );
 
+  // Thrown at the end, so that this delivery is repeated. Every other failure here is only reported.
+  let seedReportError: unknown = null;
   try {
     const workflowRun = payload.workflow_run as WorkflowRunEvent["workflow_run"];
     const repository = payload.repository as WorkflowRunEvent["repository"];
@@ -2162,6 +2233,17 @@ eventHandler.on("workflow_run", async ({ payload }: { payload: WorkflowRunEvent 
     } else {
       // We don't capture events for handout or solution repos, do we need to?
       // Sentry.captureMessage(`No matching repository found for ${repository.full_name}`, scope);
+    }
+
+    // A seeded repository's grading run that failed before it claimed its dispatch. First, because the job must hear of
+    // it even when the event can't be logged below. Postgres ignores it once the run has claimed the dispatch.
+    if (eventType === "completed") {
+      try {
+        await reportSeedRunFailure(adminSupabase, { id: repositoryId, lookupError: repoError }, workflowRun);
+      } catch (error) {
+        Sentry.captureException(error, scope);
+        seedReportError = error;
+      }
     }
 
     // Extract pull request information if available
@@ -2242,6 +2324,7 @@ eventHandler.on("workflow_run", async ({ payload }: { payload: WorkflowRunEvent 
     Sentry.captureException(error, scope);
     // Don't throw here to avoid breaking the webhook processing
   }
+  if (seedReportError) throw seedReportError;
 });
 
 // Handle deployment_status events. Records one github_deployments row per
@@ -2733,6 +2816,44 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
   console.log(`[PR_INGEST] done ${ctx}`);
 }
 
+/** How long a merged sync pull request waits for the job that holds the repository. */
+const SYNC_MERGE_LEASE_ATTEMPTS = 4;
+const SYNC_MERGE_LEASE_WAIT_MS = 2000;
+
+/** Tells a repository seed that its `import/split-job-<id>` pull request was merged, closed, or reopened. */
+async function handleSeedPullRequestEvent(payload: PullRequestEvent, scope: Sentry.Scope): Promise<void> {
+  const { pull_request: pr, repository } = payload;
+  if ((payload.action !== "closed" && payload.action !== "reopened") || seedJobOfBranch(pr.head.ref) === null) return;
+  scope.setTag("seed_pull_request", "true");
+  scope.setTag("pr_number", pr.number.toString());
+
+  const adminSupabase = createClient<Database>(
+    Deno.env.get("SUPABASE_URL") || "",
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
+    { auth: REQUEST_SCOPED_AUTH_OPTIONS }
+  );
+  const { data: repo, error } = await adminSupabase
+    .from("repositories")
+    .select("id")
+    .eq("git_provider", "github")
+    .eq("repository", repository.full_name)
+    .maybeSingle();
+  if (error) throw error;
+  if (!repo) return;
+  scope.setTag("repository_id", repo.id.toString());
+
+  const target = { repositoryId: repo.id, repository: repository.full_name };
+  const prState = seedPullRequestState(pr);
+  const deps = gitHubSeedPullRequests(scope);
+  const result =
+    payload.action === "reopened"
+      ? await reconcileSeedPullRequestReopened(adminSupabase, target, prState, deps)
+      : await reconcileSeedPullRequest(adminSupabase, target, prState, deps);
+  console.log(
+    `[PULL_REQUEST] Seed PR ${payload.action}: ${repository.full_name} PR#${pr.number}, ${JSON.stringify(result)}`
+  );
+}
+
 // Handle pull_request events (PR-mode submissions + tracking sync PR merges)
 eventHandler.on("pull_request", async ({ payload }: { payload: PullRequestEvent }) => {
   const scope = new Sentry.Scope();
@@ -2751,8 +2872,21 @@ eventHandler.on("pull_request", async ({ payload }: { payload: PullRequestEvent 
     prIngestError = error;
   }
 
+  // The pull request of a repository seed. Kept apart from the sync pull requests below, which only count once
+  // merged: closing this one without merging ends the seed. A failure is thrown at the end, like one above, so that the
+  // delivery is repeated.
+  let seedError: unknown = null;
+  try {
+    await handleSeedPullRequestEvent(payload, scope);
+  } catch (error) {
+    if (!(error instanceof ExpectedRetryError)) Sentry.captureException(error, scope);
+    seedError = error;
+  }
+
+  // Set when another job still held the repository, so the merge is not recorded yet.
+  let deferred: ExpectedRetryError | null = null;
   // Sync-PR merge bookkeeping. Wrapped in an IIFE so its early returns don't skip
-  // the prIngestError rethrow below; its own try/catch already swallows failures.
+  // the rethrows below; its own try/catch already swallows failures.
   await (async () => {
     // Only handle "closed" events where the PR was merged
     if (payload.action !== "closed" || !payload.pull_request.merged) {
@@ -2776,15 +2910,43 @@ eventHandler.on("pull_request", async ({ payload }: { payload: PullRequestEvent 
       { auth: REQUEST_SCOPED_AUTH_OPTIONS }
     );
 
+    let lease: Awaited<ReturnType<typeof holdRepositoryLease>> = null;
     try {
       const repoFullName = payload.repository.full_name;
 
-      // Find the repository in our database
-      const { data: repo, error: repoError } = await adminSupabase
+      const { data: tracked, error: trackedError } = await adminSupabase
         .from("repositories")
-        .select("id, synced_handout_sha, desired_handout_sha, sync_data, sync_blocked_at")
+        .select("id")
         .eq("git_provider", "github")
         .eq("repository", repoFullName)
+        .maybeSingle();
+      if (trackedError) {
+        Sentry.captureException(trackedError, scope);
+        return;
+      }
+      // Not one of our tracked repositories
+      if (!tracked) return;
+
+      // Under the repository's lease. The job that holds it records its own result: the sync that merged this very
+      // pull request, usually, which is done a moment later, or a seed.
+      for (let attempt = 1; lease === null; attempt++) {
+        lease = await holdRepositoryLease(adminSupabase, tracked.id, "sync_repo_to_handout");
+        if (lease !== null) break;
+        if (attempt >= SYNC_MERGE_LEASE_ATTEMPTS) {
+          scope.setTag("sync_pr_merge_deferred", "repository_lease_busy");
+          deferred = new ExpectedRetryError(`Repository ${tracked.id} is being changed by another job`, {
+            fingerprint: ["github-repo-webhook", "sync-pr-merge-deferred"]
+          });
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, SYNC_MERGE_LEASE_WAIT_MS));
+      }
+
+      // Read under the lease, so that what is written below can't be based on an older row.
+      const { data: repo, error: repoError } = await adminSupabase
+        .from("repositories")
+        .select("id, synced_handout_sha, synced_repo_sha, desired_handout_sha, sync_data, sync_blocked_at")
+        .eq("id", tracked.id)
         .maybeSingle();
 
       if (repoError) {
@@ -2792,121 +2954,78 @@ eventHandler.on("pull_request", async ({ payload }: { payload: PullRequestEvent 
         return;
       }
 
-      if (!repo) {
-        // Not one of our tracked repositories
-        return;
-      }
+      if (!repo) return;
 
       scope.setTag("repository_id", repo.id.toString());
 
-      // Extract the short SHA from branch name (sync-to-abc1234 -> abc1234)
-      const shortSha = branchName.replace("sync-to-", "");
+      // A seed that finished after this merge has replaced what the merge left on the default branch, and has
+      // recorded the handout its own commit holds. A late delivery must not undo that.
+      const { data: laterSeed, error: seedError } = await adminSupabase
+        .from("repository_seed_jobs")
+        .select("id")
+        .eq("target_repository_id", repo.id)
+        .eq("mode", "seed_main")
+        .not("result_sha", "is", null)
+        .gte("completed_at", payload.pull_request.merged_at ?? new Date().toISOString())
+        .limit(1)
+        .maybeSingle();
+      if (seedError) throw seedError;
+      if (laterSeed) {
+        scope.setTag("skipped_reason", "sync_pr_merged_before_seed");
+        return;
+      }
 
-      // Use the full SHA from desired_handout_sha if it matches the short SHA prefix,
-      // otherwise fall back to the short SHA (handles edge cases). synced_handout_sha is tried
-      // too: when a LATER revision has already raised desired_handout_sha, it is the row's
-      // other recorded sha that this branch can still name in full.
-      const syncedSha = repo.desired_handout_sha?.startsWith(shortSha)
-        ? repo.desired_handout_sha
-        : repo.synced_handout_sha?.startsWith(shortSha)
-          ? repo.synced_handout_sha
-          : shortSha;
-
-      // WHICH REVISION THIS PULL REQUEST IS FOR, and why the answer decides what survives.
-      //
-      // A sync that could not be delivered records `blocked_by_student_changes` along with the
-      // revision it was blocked at and the paths that blocked it, and it carries forward the
-      // pull request an EARLIER revision opened, because that PR is still open and still the
-      // thing the student has to merge. When they merge it, this handler runs -- for the older
-      // revision. Replacing sync_data wholesale then deleted a live revision's status and its
-      // unresolved paths, while sync_blocked_at stayed set: the row read "Sync Finalizing",
-      // the instructor lost the only record of what was actually blocking, and the durable
-      // marker sat there with nothing to explain it.
-      //
-      // The branch name carries the revision as its 7-character prefix, which is what makes
-      // the two cases distinguishable at all.
-      const priorSyncData = (repo.sync_data ?? {}) as {
-        status?: string;
-        blocked_handout_sha?: string;
-        unresolved_paths?: string[];
-        last_sync_error?: string;
-        terminal_reason?: string;
-        branch_name?: string;
-      };
-      // The durable COLUMN, not a display status, is what says a person is still needed. Two
-      // outcomes set it and both carry an earlier revision's pull request: the blocked one
-      // ("every changed file is the student's own work") and a terminal failure
-      // (sync_branch_not_ours, sync_branch_moved, sync_tree_too_large). Recognizing only the
-      // first meant merging that older PR cleared the marker and overwrote a terminal
-      // failure's state -- and because desired_handout_sha already equalled the newer
-      // revision, non-forced queueing then skipped the repository as up to date while it sat
-      // on the older one.
-      const wasBlocked = repo.sync_blocked_at !== null;
-      const blockedRevision = wasBlocked ? priorSyncData.blocked_handout_sha : undefined;
-      // Only a blocker on a DIFFERENT revision survives. When the merged PR is the blocked
-      // revision's own, merging it is what resolved it. A blocker whose revision was not
-      // recorded is preserved: an unreadable marker is not a cleared one, and the failure
-      // direction has to be a repository that stays visibly stuck rather than one that
-      // reports itself finished.
-      const stillBlockedOnNewerRevision = wasBlocked && !blockedRevision?.startsWith(shortSha);
-      scope.setTag("sync_pr_merge_preserves_block", String(stillBlockedOnNewerRevision));
-
-      // For "Rebase and merge" PRs, merge_commit_sha is null, so fall back to head SHA
-      const effectiveMergeSha = payload.pull_request.merge_commit_sha || payload.pull_request.head.sha;
-
-      scope.setTag("short_sha", shortSha);
+      const recorded = (repo.sync_data ?? {}) as RecordedSyncPullRequest & { pr_state?: string };
+      const { pull_request } = payload;
+      let evidence: Partial<SyncMergeEvidence> = {};
+      // Any other pull request writes nothing, so there is nothing to ask GitHub.
+      if (isPendingSyncPullRequest(pull_request, recorded)) {
+        try {
+          // Undefined for the E2E repositories, which GitHub doesn't have. Nothing is recorded for those.
+          const defaultHead = await getDefaultBranchHead(repoFullName, scope);
+          const octokit = defaultHead ? await getOctoKit(repoFullName, scope) : undefined;
+          if (octokit) evidence = await confirmSyncMerge(octokit, pull_request, recorded, defaultHead, scope);
+        } catch (error) {
+          // Without an answer the merge can't be recorded, and dropping the event would lose it.
+          scope.setTag("sync_pr_merge_deferred", "ancestry_unknown");
+          Sentry.captureException(error, scope);
+          deferred = new ExpectedRetryError(`Could not check the merge of a sync pull request in ${repoFullName}`, {
+            fingerprint: ["github-repo-webhook", "sync-pr-merge-deferred"]
+          });
+          return;
+        }
+        scope.setTag("sync_pr_merge_on_default_branch", String(evidence.mergeOnDefaultBranch === true));
+      }
+      const update = mergedSyncPullRequestUpdate(pull_request, repo, new Date(), evidence);
+      if (update === null) {
+        // Somebody's own pull request, from a branch named like a sync's, a merge that the row already records, or one
+        // that the default branch doesn't have any more. Nothing about the sync changed.
+        scope.setTag("skipped_reason", "not_a_pending_sync_pr");
+        return;
+      }
+      const { syncedSha } = update;
+      scope.setTag("sync_pr_merge_preserves_block", String(update.preservesBlock));
       scope.setTag("synced_sha", syncedSha);
-      scope.setTag("merge_sha", effectiveMergeSha);
+      scope.setTag("merge_sha", update.mergeSha);
+      scope.setTag("sync_pr_merge_verified", String(update.deliveredSha !== null));
 
-      // Update the repository sync status
-      const { error: updateError } = await adminSupabase
-        .from("repositories")
-        .update({
-          synced_handout_sha: syncedSha,
-          synced_repo_sha: effectiveMergeSha,
-          // The marker is cleared by a merge of the revision it was set for, and only that.
-          // A newer revision is still undelivered and still needs a person, so its retry
-          // record has to outlive an older pull request being merged.
-          ...(stillBlockedOnNewerRevision ? {} : { sync_blocked_at: null, sync_block_reason: null }),
-          sync_data: {
-            // The newer revision's blocker, kept ahead of this PR's bookkeeping so a merge of
-            // an older pull request cannot report the repository as finished. Its own status
-            // is carried rather than assumed, because the two shapes are not interchangeable:
-            // one names the files the student has to apply, the other names the error class a
-            // person has to act on.
-            ...(stillBlockedOnNewerRevision
-              ? {
-                  status: priorSyncData.status,
-                  blocked_handout_sha: blockedRevision,
-                  unresolved_paths: priorSyncData.unresolved_paths,
-                  last_sync_error: priorSyncData.last_sync_error,
-                  terminal_reason: priorSyncData.terminal_reason
-                }
-              : // Nothing newer is blocked, so this merge IS the outcome -- but a sync can
-                // write some files and still leave others to the student, and those paths are
-                // recorded alongside the open pull request. They are the only record that
-                // those handout changes never arrived, and they do not stop being absent
-                // because the PR carrying the rest was merged. Carried when this merge is the
-                // pull request they were recorded with.
-                priorSyncData.branch_name === branchName && priorSyncData.unresolved_paths?.length
-                ? { unresolved_paths: priorSyncData.unresolved_paths }
-                : {}),
-            pr_number: payload.pull_request.number,
-            pr_url: payload.pull_request.html_url,
-            pr_state: "merged",
-            branch_name: branchName,
-            last_sync_attempt: new Date().toISOString(),
-            merge_sha: effectiveMergeSha,
-            merged_by: payload.pull_request.merged_by?.login,
-            merged_at: payload.pull_request.merged_at
-          }
-        })
-        .eq("id", repo.id);
+      // Written only while this still holds the lease, and only onto the row read above.
+      // function-grants: service-role
+      const { data: updated, error: updateError } = await adminSupabase.rpc("update_repository_metadata_with_lease", {
+        p_repository_id: repo.id,
+        p_owner_token: lease.ownerToken,
+        ...update.args
+      });
 
       if (updateError) {
         scope.setTag("error_source", "repository_update_failed");
         Sentry.captureException(updateError, scope);
         throw updateError;
+      }
+      if (updated !== true) {
+        lease.assertHeld();
+        scope.setTag("skipped_reason", "sync_pr_merge_superseded");
+        return;
       }
 
       Sentry.addBreadcrumb({
@@ -2918,8 +3037,18 @@ eventHandler.on("pull_request", async ({ payload }: { payload: PullRequestEvent 
         `[PULL_REQUEST] Sync PR merged: ${repoFullName} PR#${payload.pull_request.number}, synced to ${syncedSha}`
       );
     } catch (error) {
+      if (error instanceof RepositoryLeaseLostError) {
+        // Nothing was written, so the merge is recorded when GitHub delivers it again.
+        scope.setTag("sync_pr_merge_deferred", "repository_lease_lost");
+        deferred = new ExpectedRetryError(error.message, {
+          fingerprint: ["github-repo-webhook", "sync-pr-merge-deferred"]
+        });
+        return;
+      }
       Sentry.captureException(error, scope);
       // Don't throw - allow webhook to complete
+    } finally {
+      await lease?.release();
     }
   })();
 
@@ -2928,6 +3057,9 @@ eventHandler.on("pull_request", async ({ payload }: { payload: PullRequestEvent 
   if (prIngestError) {
     throw prIngestError;
   }
+  // The same for a merge that could not be recorded yet.
+  if (seedError) throw seedError;
+  if (deferred) throw deferred;
 });
 
 // Type guard to check if a unit is a mutation test unit

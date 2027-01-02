@@ -87,7 +87,15 @@ the edge-functions pod follows from those two facts:
       "SENTRY_DSN"
       "REDIS_URL"
       "UPSTASH_REDIS_REST_URL"
-      "UPSTASH_REDIS_REST_TOKEN" -}}
+      "UPSTASH_REDIS_REST_TOKEN"
+      "FORGEJO_URL"
+      "FORGEJO_INTERNAL_URL"
+      "FORGEJO_AUTH_SOURCE_ID"
+      "FORGEJO_WORKER_USERNAME"
+      "FORGEJO_WORKER_TOKEN"
+      "FORGEJO_WORKER_USE_ADMIN"
+      "FORGEJO_ADMIN_USERNAME"
+      "FORGEJO_ADMIN_PASSWORD" -}}
 {{- range $e := $w.extraEnv -}}
 {{- if has $e.name (list "INJECT_DLQ_FAILURE" "NODE_ENV") -}}
 {{- fail (printf "handoutSyncWorker.extraEnv must not set %s. processEnvelope() injects artificial failures that drive messages into the DLQ when NODE_ENV is not \"production\" and INJECT_DLQ_FAILURE=1; the chart pins NODE_ENV=production and refuses both here, because a duplicate env name's later entry wins." $e.name) -}}
@@ -133,15 +141,15 @@ the edge-functions pod follows from those two facts:
 {{- $_ := set $resources "requests" (merge (dict "ephemeral-storage" (printf "%dMi" $ephemeralMi)) ($resources.requests | default dict)) -}}
 {{- /* Every in-flight job at the ceiling must fit with the cache already at the
        eviction mark; otherwise the size check passes jobs that together fill
-       /work. Per job that is 2 x maxRepoKib: the student repo fetched into the
-       job's bare repo, plus its template fetched into the cache (the per-
-       template mutex serializes only fetches of the SAME template, so
-       `concurrency` jobs can each be pulling a different one). So:
-         concurrency x 2 x maxRepoKib <= workSizeLimit x (100 - workEvictPercent)%  */ -}}
-{{- $jobsKib := mul $maxRepoKib 2 (int64 $w.concurrency) -}}
+       /work. Per job that is 3 x maxRepoKib, set by a repository seed: the
+       source and the target with their full histories, plus the handout's
+       objects and pack scratch. (A handout sync needs 2: the student repo, and
+       a template fetched into the cache.) So:
+         concurrency x 3 x maxRepoKib <= workSizeLimit x (100 - workEvictPercent)%  */ -}}
+{{- $jobsKib := mul $maxRepoKib 3 (int64 $w.concurrency) -}}
 {{- $headroomKib := div (mul $workKib (sub 100 $evict)) 100 -}}
 {{- if gt $jobsKib $headroomKib -}}
-{{- fail (printf "handoutSyncWorker.concurrency=%d x 2 x maxRepoKib=%d (%d MiB) does not fit in the %d%% of workSizeLimit=%s (%d MiB) left above the cache eviction mark (workEvictPercent=%d). Each in-flight job may hold a student repo and a newly fetched template, both at the ceiling; together they would fill /work, and the kubelet would evict the pod with every other job on it. Raise workSizeLimit, lower workEvictPercent, lower maxRepoKib, or lower concurrency (and add replicas)." (int $w.concurrency) $maxRepoKib (div $jobsKib 1024) (sub 100 $evict) $workLimit (div $headroomKib 1024) $evict) -}}
+{{- fail (printf "handoutSyncWorker.concurrency=%d x 3 x maxRepoKib=%d (%d MiB) does not fit in the %d%% of workSizeLimit=%s (%d MiB) left above the cache eviction mark (workEvictPercent=%d). Each in-flight job may hold a source repo, a target repo and as much again in handout objects and pack scratch, all at the ceiling; together they would fill /work, and the kubelet would evict the pod with every other job on it. Raise workSizeLimit, lower workEvictPercent, lower maxRepoKib, or lower concurrency (and add replicas)." (int $w.concurrency) $maxRepoKib (div $jobsKib 1024) (sub 100 $evict) $workLimit (div $headroomKib 1024) $evict) -}}
 {{- end -}}
 
 {{- /* --allow-net for the worker's JavaScript (values: handoutSyncWorker.allowNet). */ -}}
@@ -155,6 +163,7 @@ the edge-functions pod follows from those two facts:
 {{- end -}}
 {{- with $redisHost }}{{ $allowNet = append $allowNet . }}{{ end -}}
 {{- with $w.allowNet.sentry }}{{ $allowNet = append $allowNet . }}{{ end -}}
+{{- if .Values.forgejo.enabled }}{{ $allowNet = append $allowNet (include "pawtograder.forgejo.internalHost" .) }}{{ end -}}
 {{- range $w.allowNet.extraHosts }}{{ $allowNet = append $allowNet . }}{{ end -}}
 {{- range $h := $allowNet -}}
 {{- if not (regexMatch "^[A-Za-z0-9.-]+:[0-9]+$" (toString $h)) -}}
@@ -401,6 +410,50 @@ spec:
                   name: {{ $secretFor.redis }}
                   key: UPSTASH_REDIS_REST_TOKEN
                   optional: true
+            {{- end }}
+            {{- if .Values.forgejo.enabled }}
+            # Forgejo (_shared/ForgejoWrapper.ts). FORGEJO_URL is the instance's
+            # identity, as stored in git_accounts.instance_url; every request and
+            # git remote goes to FORGEJO_INTERNAL_URL, the in-release Service,
+            # which is also what --allow-net and the egress policy admit.
+            - name: FORGEJO_URL
+              value: {{ include "pawtograder.forgejo.url" . | quote }}
+            - name: FORGEJO_INTERNAL_URL
+              value: "http://{{ include "pawtograder.forgejo.internalHost" . }}"
+            {{- with include "pawtograder.forgejo.authSourceId" . }}
+            - name: FORGEJO_AUTH_SOURCE_ID
+              value: {{ . | quote }}
+            {{- end }}
+            # optional: without the account only Forgejo seeds fail, with an error
+            # that names these keys. A required ref would stop GitHub syncs too.
+            - name: FORGEJO_WORKER_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pawtograder.forgejo.gitWorkerSecret" . }}
+                  key: FORGEJO_WORKER_USERNAME
+                  optional: true
+            - name: FORGEJO_WORKER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pawtograder.forgejo.gitWorkerSecret" . }}
+                  key: FORGEJO_WORKER_TOKEN
+                  optional: true
+            {{- if $w.forgejo.useAdmin }}
+            # Opt-in fallback (handoutSyncWorker.forgejo.useAdmin). The account
+            # above still wins when it is set.
+            - name: FORGEJO_WORKER_USE_ADMIN
+              value: "true"
+            - name: FORGEJO_ADMIN_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pawtograder.forgejo.adminSecret" . }}
+                  key: username
+            - name: FORGEJO_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pawtograder.forgejo.adminSecret" . }}
+                  key: password
+            {{- end }}
             {{- end }}
             {{- with $w.extraEnv }}
             {{- toYaml . | nindent 12 }}

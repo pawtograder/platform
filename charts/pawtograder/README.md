@@ -1088,9 +1088,16 @@ ways an operator has to know about:
 - Its environment is an allowlist of `secretKeyRef`s, not `envFrom`. If the
   GitHub App keys live outside `pawtograder-edge-functions`, name that Secret in
   `handoutSyncWorker.secretSources.github`.
-- Enabling it requires its image tag to exist. The image build does not gate
-  the staging deploy or the chart release, so a missing image shows up only as
-  an ImagePullBackOff on this Deployment.
+- With `forgejo.enabled` it also runs git on this release's Forgejo, as the
+  account in `FORGEJO_WORKER_USERNAME` and `FORGEJO_WORKER_TOKEN`. Put both keys
+  in a Secret of their own and name it in `handoutSyncWorker.secretSources.forgejo`.
+  The default is `secrets.names.edgeFunctions`, which gives the edge functions
+  the token too. The chart adds Forgejo's Service to the worker's `--allow-net`
+  and egress policy.
+- Enabling it requires its image tag to exist. `release-images.yml` checks this
+  for the staging deploy, and for the chart release when a shipped values file
+  enables the worker. A deploy from your own values is not checked: a missing
+  image shows up as an ImagePullBackOff on this Deployment.
 - It ships its own ingress and egress policy. Ingress admits only the metrics
   port from the monitoring namespace; HTTPS egress never reaches private
   (RFC 1918, CGNAT, link-local) addresses. The plain `NetworkPolicy` form needs
@@ -1102,7 +1109,8 @@ ways an operator has to know about:
   a private address, add an explicit allow rule in
   `handoutSyncWorker.networkPolicy.extraEgress` (plain `NetworkPolicy`) or
   `handoutSyncWorker.networkPolicy.cilium.extraEgress` (`CiliumNetworkPolicy`).
-- `/work` is a 20Gi `emptyDir` per pod, and the chart sets the pod's
+- `/work` is a 32Gi `emptyDir` per pod (3 × `maxRepoKib` per concurrent job,
+  above the cache eviction mark), and the chart sets the pod's
   `ephemeral-storage` request to `/work` plus `/tmp`, so nodes need the disk.
 - On SIGTERM it waits up to `shutdownGraceSeconds` (240s) for in-flight syncs,
   then aborts them; their messages redeliver after the visibility timeout and

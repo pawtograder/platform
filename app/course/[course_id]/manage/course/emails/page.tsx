@@ -396,6 +396,7 @@ function EmailsInnerPage() {
       allAssignmentGroups.find(
         (group) =>
           group.assignment_id === assignment.id &&
+          group.archived_at == null &&
           (group.assignment_groups_members ?? []).some((member) => member.profile_id === profile_id)
       ) ?? null
     );

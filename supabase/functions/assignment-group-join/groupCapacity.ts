@@ -32,7 +32,7 @@ export function groupFullForApprovalMessage(groupName: string, memberCount: numb
 export type AcceptInvitationOutcome =
   | { ok: true; member_id: number }
   | { ok: false; error: "group_full"; member_count: number; max_group_size: number }
-  | { ok: false; error: "already_member" | "already_in_assignment_group" | "invitation_not_found" };
+  | { ok: false; error: "already_member" | "already_in_assignment_group" | "invitation_not_found" | "group_archived" };
 
 /**
  * Narrows the jsonb that public.accept_assignment_group_invitation returns. The RPC enforces max_group_size
@@ -55,7 +55,8 @@ export function parseAcceptInvitationResult(result: unknown): AcceptInvitationOu
     if (
       r.error === "already_member" ||
       r.error === "already_in_assignment_group" ||
-      r.error === "invitation_not_found"
+      r.error === "invitation_not_found" ||
+      r.error === "group_archived"
     ) {
       return { ok: false, error: r.error };
     }
@@ -70,7 +71,12 @@ export type ApproveJoinRequestOutcome =
   | { ok: false; error: "join_request_not_pending"; status: string }
   | {
       ok: false;
-      error: "join_request_not_found" | "not_group_member" | "already_member" | "already_in_assignment_group";
+      error:
+        | "join_request_not_found"
+        | "not_group_member"
+        | "already_member"
+        | "already_in_assignment_group"
+        | "group_archived";
     };
 
 /**
@@ -98,7 +104,8 @@ export function parseApproveJoinRequestResult(result: unknown): ApproveJoinReque
       r.error === "join_request_not_found" ||
       r.error === "not_group_member" ||
       r.error === "already_member" ||
-      r.error === "already_in_assignment_group"
+      r.error === "already_in_assignment_group" ||
+      r.error === "group_archived"
     ) {
       return { ok: false, error: r.error };
     }

@@ -330,6 +330,15 @@ export const EDGE_FUNCTION_OVERRIDES: Record<string, Override> = {
     uncertain: "Octokit repo objects; URL fields embed name/full_name and are caught by substring matching"
   },
   repositoryGetFile: { kind: withErrors({ "$.content": "free_text" }) },
+  repositoryHeadInfo: {
+    kind: withErrors({
+      "$.repositories[*].repository": "handle",
+      "$.repositories[*].default_branch": "free_text",
+      "$.repositories[*].head_commit_message": "free_text",
+      "$.repositories[*].metadata_warning": "free_text",
+      "$.repositories[*].error": "free_text"
+    })
+  },
   repositoryListCommits: {
     kind: withErrors({
       "$.commits[*].commit.author.name": "name",

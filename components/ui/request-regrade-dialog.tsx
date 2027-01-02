@@ -9,6 +9,7 @@ import {
   DialogTrigger
 } from "@/components/ui/dialog";
 import { useAssignmentData, useRubricCheck, useRubricCriteria } from "@/hooks/useAssignment";
+import { useIsSubmissionGroupArchived } from "@/hooks/useArchivedAssignmentGroups";
 import { useClassProfiles, useIsReadOnly } from "@/hooks/useClassProfiles";
 import { useSubmission, useSubmissionController } from "@/hooks/useSubmission";
 import { SubmissionArtifactComment, SubmissionComments, SubmissionFileComment } from "@/utils/supabase/DatabaseTypes";
@@ -33,6 +34,7 @@ export default function RequestRegradeDialog({
   const submissionController = useSubmissionController();
   const { private_profile_id } = useClassProfiles();
   const isReadOnly = useIsReadOnly();
+  const isGroupArchived = useIsSubmissionGroupArchived();
   const assignment = useAssignmentData();
 
   const isGroupSubmission = submission.assignment_group_id !== null;
@@ -104,8 +106,9 @@ export default function RequestRegradeDialog({
 
   const pointsText = rubricCriteria?.is_additive ? `+${comment?.points}` : `-${comment?.points}`;
 
-  // Read-only: an instructor viewing as a student cannot open regrade requests.
-  if (isReadOnly) {
+  // Read-only: an instructor viewing as a student cannot open regrade requests, and nobody can on an
+  // archived group's submission.
+  if (isReadOnly || isGroupArchived) {
     return null;
   }
 

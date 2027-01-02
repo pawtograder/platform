@@ -1,9 +1,11 @@
 import { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import type { CheckRunStatus } from "../_shared/FunctionTypes.d.ts";
+import { seedRunFailure } from "../_shared/GradingTag.ts";
 import { recordMissingGraderResult } from "../_shared/missingGraderResult.ts";
 import { findStudentRepository } from "../_shared/RepoPush.ts";
 import { Database, Json } from "../_shared/SupabaseTypes.d.ts";
+import { GRADE_WORKFLOW_PATH } from "../_shared/syncConflictGuard.ts";
 
 export const FORGEJO_ACTION_RUN_EVENTS = ["action_run_success", "action_run_failure"] as const;
 
@@ -146,6 +148,19 @@ export async function handleForgejoActionRun(
     Sentry.captureMessage("Forgejo run completion matches no single attempt; no fallback result written", scope);
   }
 
+  // First, so that a failure to log the event below can't keep it from the seed job. Its own failure is thrown once the
+  // rest is done.
+  // An ambiguous completion can belong to an earlier attempt, while a later one is still grading. It then has a
+  // submission, so the run did claim the seed's dispatch and reports for itself.
+  let seedReportError: unknown = null;
+  if (studentRepo && !ambiguous) {
+    try {
+      await reportSeedRunFailure(adminSupabase, studentRepo.id, run, scope);
+    } catch (error) {
+      seedReportError = error;
+    }
+  }
+
   await insertWorkflowEvent(adminSupabase, run, studentRepo, runAttempt, stoppedAt, scope);
 
   if (!studentRepo) {
@@ -175,6 +190,37 @@ export async function handleForgejoActionRun(
       },
       scope.clone()
     );
+  }
+  if (seedReportError) throw seedReportError;
+}
+
+/** Ends the grading of a seeded repository whose run failed before it reached autograder-create-submission. */
+async function reportSeedRunFailure(
+  adminSupabase: SupabaseClient<Database>,
+  repositoryId: number,
+  run: ForgejoActionRun,
+  scope: Sentry.Scope
+): Promise<void> {
+  const failure = seedRunFailure({
+    head_branch: run.prettyref,
+    head_sha: run.commit_sha,
+    conclusion: run.status,
+    path: run.workflow_id === GRADE_WORKFLOW_FILE ? GRADE_WORKFLOW_PATH : null,
+    event: run.event
+  });
+  if (!failure) return;
+  // function-grants: service-role
+  const { error } = await adminSupabase.rpc("seed_fail_workflow_run", {
+    p_seed_job_id: failure.jobId,
+    p_generation: failure.generation,
+    p_repository_id: repositoryId,
+    p_sha: failure.sha,
+    p_error: failure.reason
+  });
+  if (error) {
+    scope.setTag("error_source", "seed_fail_workflow_run_failed");
+    Sentry.captureException(error, scope);
+    throw error;
   }
 }
 

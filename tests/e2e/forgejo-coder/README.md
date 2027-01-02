@@ -38,8 +38,10 @@ tests/e2e/forgejo-coder/run-remote.sh --namespace cs4535-workspaces \
 2. Registers Forgejo and Coder as OAuth clients (`tests/e2e/sso/register-oauth-clients.ts`).
 3. Starts Forgejo and Coder (`docker-compose.yml`), creates the Forgejo admin and the `pawtograder`
    login source, and creates Coder's first owner.
-4. Builds Pawtograder and serves it with `next start` on `PAW_PORT` (default 3300).
-5. Writes `tests/e2e/sso/.forgejo-coder-e2e.json` and runs `playwright.forgejo-coder.config.ts`.
+4. Serves the edge functions (`functions-router.ts`) and starts the git worker in its production image,
+   with its own Forgejo account. Its `/healthz` is on `GIT_WORKER_PORT` (default 3190).
+5. Builds Pawtograder and serves it with `next start` on `PAW_PORT` (default 3300).
+6. Writes `tests/e2e/sso/.forgejo-coder-e2e.json` and runs `playwright.forgejo-coder.config.ts`.
 
 | Service     | Browser URL                    |
 | ----------- | ------------------------------ |

@@ -62,6 +62,11 @@ jest.mock("@/hooks/useAssignment", () => ({
 }));
 
 let mockIsGraderOrInstructor = false;
+let mockIsGroupArchived = false;
+
+jest.mock("@/hooks/useArchivedAssignmentGroups", () => ({
+  useIsSubmissionGroupArchived: () => mockIsGroupArchived
+}));
 
 jest.mock("@/hooks/useClassProfiles", () => ({
   useClassProfiles: () => ({ isReadOnly: false }),
@@ -309,6 +314,7 @@ describe("submission switcher 'Make active' gates (submission ingestion)", () =>
 
   afterEach(() => {
     mockIsGraderOrInstructor = false;
+    mockIsGroupArchived = false;
   });
 
   it("offers 'Make active' only on complete, gradable rows: not while ingesting, not on rejected pushes or fileless uploads", async () => {
@@ -367,6 +373,23 @@ describe("submission switcher 'Make active' gates (submission ingestion)", () =>
     await renderOpenSwitcher();
     await waitFor(() => expect(mockOwnerGroupMemberships).toHaveBeenCalledTimes(1));
 
+    expect(screen.queryByRole("button", { name: "Make submission #1 active" })).toBeNull();
+  });
+
+  it.each([
+    ["a student", false],
+    ["staff", true]
+  ])("hides it from %s on an archived group's submission, and says why", async (_label, isStaff) => {
+    mockIsGraderOrInstructor = isStaff;
+    mockIsGroupArchived = true;
+    mockUseList.mockReturnValue({
+      data: { data: [row({ id: 5, ordinal: 2, is_active: true }), row({ id: 4, ordinal: 1 })] },
+      isLoading: false
+    });
+
+    await renderOpenSwitcher();
+
+    expect(screen.getByText(/This group is archived/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Make submission #1 active" })).toBeNull();
   });
 

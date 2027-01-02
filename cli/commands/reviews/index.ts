@@ -471,7 +471,10 @@ export const builder = (yargs: Argv) => {
           const excluded = data.submissions_excluded;
           if (
             excluded &&
-            (excluded.stubs > 0 || excluded.dropped_students > 0 || (excluded.ingestion_pending ?? 0) > 0)
+            (excluded.stubs > 0 ||
+              excluded.dropped_students > 0 ||
+              (excluded.ingestion_pending ?? 0) > 0 ||
+              (excluded.archived_groups ?? 0) > 0)
           ) {
             if (excluded.stubs > 0) {
               logger.info(
@@ -481,6 +484,9 @@ export const builder = (yargs: Argv) => {
             }
             if (excluded.dropped_students > 0) {
               logger.info(`Skipped ${excluded.dropped_students} submission(s) whose students are no longer enrolled`);
+            }
+            if ((excluded.archived_groups ?? 0) > 0) {
+              logger.info(`Skipped ${excluded.archived_groups} submission(s) of archived groups`);
             }
             if ((excluded.ingestion_pending ?? 0) > 0) {
               logger.info(

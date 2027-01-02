@@ -133,6 +133,9 @@ const TABLE_TO_CHANNEL_MAP: Partial<Record<TablesThatHaveAnIDField, ChannelType[
   // that embed members refetch the affected groups. See 20261224100000_assignment_groups_realtime.
   assignment_groups: ["staff"],
   assignment_groups_members: [],
+  // Splits and merges (#1278), broadcast as ids only.
+  assignment_group_transitions: ["staff"],
+  repository_seed_jobs: ["staff"],
   classes: [],
   notifications: [], // Only triggers email queue, no realtime broadcasts
   // Tables broadcast via class:$class_id:staff channel

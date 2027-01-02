@@ -29,6 +29,7 @@ import {
 
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { Tooltip } from "@/components/ui/tooltip";
+import { useIsSubmissionGroupArchived } from "@/hooks/useArchivedAssignmentGroups";
 import { useClassProfiles, useIsGraderOrInstructor, useIsReadOnly, useIsStudent } from "@/hooks/useClassProfiles";
 import { useAssignmentGroupWithMembersLoadState } from "@/hooks/useCourseController";
 import {
@@ -513,6 +514,17 @@ function CompleteReviewAssignmentDialog({
   );
 }
 
+/** The completion button for an archived group's submission, whose reviews the database keeps as they are. */
+function ArchivedGroupCompleteButton({ size, children }: { size?: "sm" | "md"; children: string }) {
+  return (
+    <Tooltip content="This group was archived, so its reviews can't be changed.">
+      <Button size={size} variant="surface" disabled>
+        {children}
+      </Button>
+    </Tooltip>
+  );
+}
+
 /**
  * Renders a button and popover interface for marking the active review assignment as complete.
  * Only checks the rubric parts assigned to the review assignment.
@@ -534,6 +546,11 @@ export function CompleteReviewAssignmentButton({ size = "md" }: { size?: "sm" | 
   const { canGoToNext, afterCompletion } = useAfterCompletion();
   // Viewing the course as a student: the database lets only the assignee complete their own review.
   const isReadOnly = useIsReadOnly();
+  const isGroupArchived = useIsSubmissionGroupArchived();
+
+  if (isGroupArchived) {
+    return <ArchivedGroupCompleteButton size={size}>Complete Review Assignment</ArchivedGroupCompleteButton>;
+  }
 
   // gradeTargetsBlocked added for the same reason as CompleteReviewButton: the missing_* checks
   // below are always arrays and so never gated anything.
@@ -628,6 +645,7 @@ export function CompleteReviewButton() {
   const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(activeSubmissionReview?.rubric_id);
   const [isLoading, setIsLoading] = useState(false);
   const { canGoToNext, afterCompletion } = useAfterCompletion(activeSubmissionReview?.id);
+  const isGroupArchived = useIsSubmissionGroupArchived();
 
   const markComplete = useCallback(
     async (goToNext: boolean) => {
@@ -674,6 +692,10 @@ export function CompleteReviewButton() {
     },
     [activeSubmissionReview, afterCompletion, private_profile_id, submissionController.submission_reviews]
   );
+
+  if (isGroupArchived) {
+    return <ArchivedGroupCompleteButton>Complete Review</ArchivedGroupCompleteButton>;
+  }
 
   // The old guard tested the truthiness of `missing_*`, which are always arrays from a useMemo, so
   // it never fired. The real not-ready case is group membership: until it loads we cannot tell an

@@ -413,7 +413,7 @@ for (const [date, stored] of [
       await template.setRef("refs/heads/main", H);
       const student = await fx.createRepo(R);
       const S = await student.commitOn("main", { "a.txt": "a\n" });
-      const input = { templateRepo: T, fromSha: F, toSha: H, syncedRepoSha: S, repoFullName: R };
+      const input = { templateRepo: T, fromSha: F, toSha: H, syncedRepoSha: S, repoFullName: R, defaultBranch: "main" };
       assertEquals((await sync(fx, input, {}, REFUSE)).plan.analysis.handoutCommitDate, date);
       const commits: string[] = [];
       for (let i = 0; i < 2; i++) {
@@ -472,7 +472,16 @@ gitTest("spec §6.5: on a rewritten handout a modified file merges against F's b
     await student.commitOn("main", { "a.ts": TEXT_BEFORE });
     const S = await student.commitOn("main", { "a.ts": TEXT_BEFORE.replace("line2", "mine") });
     const p = commitPlan(
-      (await sync(fx, { templateRepo: T, fromSha: F, toSha: H, syncedRepoSha: S, repoFullName: R })).plan
+      (
+        await sync(fx, {
+          templateRepo: T,
+          fromSha: F,
+          toSha: H,
+          syncedRepoSha: S,
+          repoFullName: R,
+          defaultBranch: "main"
+        })
+      ).plan
     );
     assertEquals(verdicts(p.analysis.files), { "a.ts": "modified content_differs attempt_patch" });
     assertEquals(await student.show(p.commit, "a.ts"), TEXT_AFTER.replace("line2", "mine"));
@@ -872,7 +881,7 @@ gitTest("§8.3 isolation: nothing that exists only in student B reaches student 
       const { S } = students[name];
       await sync(
         fx,
-        { templateRepo: T, fromSha: F, toSha: H, syncedRepoSha: S, repoFullName: name },
+        { templateRepo: T, fromSha: F, toSha: H, syncedRepoSha: S, repoFullName: name, defaultBranch: "main" },
         { templateCache: cache }
       );
     }

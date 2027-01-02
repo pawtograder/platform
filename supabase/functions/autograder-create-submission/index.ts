@@ -12,6 +12,16 @@ import {
   runFailureCleanupAndRecordError,
   validateReloadedAutograderConfig
 } from "./submissionGuards.ts";
+import {
+  claimSeedRun,
+  classifyGradingRun,
+  completeSeedIngestion,
+  endFailedSeedRun,
+  isUnreadableArchiveError,
+  readSeedTag,
+  type SeedRun,
+  staffAuthorization
+} from "./seedSubmission.ts";
 import { createHash } from "node:crypto";
 import { TZDate } from "npm:@date-fns/tz";
 import { addSeconds, format, isAfter } from "npm:date-fns@4";
@@ -34,9 +44,15 @@ import {
   isActiveStaffProfileInClass,
   isGroupsOnlyRepositoryRunRejected
 } from "../_shared/groupSubmissionPolicy.ts";
-import { parsePreviewTagRef, previewFailureReason } from "../_shared/GradingTag.ts";
+import { previewFailureReason } from "../_shared/GradingTag.ts";
+import { recordSeedDispatchOutcome } from "../_shared/gradingDispatch.ts";
 import { hasActiveRepositoryEnrollment } from "../_shared/RepoPush.ts";
-import { ArchiveTooLargeError, downloadArchive, forgejoConfig } from "../_shared/ForgejoWrapper.ts";
+import {
+  ArchiveTooLargeError,
+  downloadArchive,
+  forgejoConfig,
+  pawtograderForgejoLogins
+} from "../_shared/ForgejoWrapper.ts";
 import { SecurityError, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
 import { attachWorkflowRunLink, workflowRunUrl } from "../_shared/workflowRunUrl.ts";
 import {
@@ -547,6 +563,9 @@ async function handleGitHubApiCall<T>(
   }
 }
 
+const NO_GRADER_REPO_MESSAGE =
+  "This assignment is not configured to use an autograder. Please let your instructor know that there is no grader repo configured for this assignment.";
+
 export async function handleRequest(req: Request, scope: Sentry.Scope) {
   scope?.setTag("function", "autograder-create-submission");
   const token = req.headers.get("Authorization");
@@ -651,6 +670,28 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
     scope?.setTag("assignment_group_id", repoData.assignment_group_id?.toString() || "none");
   }
 
+  // Pawtograder's own push to a Forgejo student repository (its creation, a staff file edit, a seed) starts grade.yml
+  // like a student's push does, but it isn't a submission. forgejo-repo-webhook drops the same pushes. A seed that
+  // should be graded is dispatched on purpose, which arrives here as `workflow_dispatch`.
+  if (
+    repoData &&
+    decoded.provider === "forgejo" &&
+    decoded.event_name === "push" &&
+    pawtograderForgejoLogins().some((login) => login.toLowerCase() === decoded.actor.toLowerCase())
+  ) {
+    scope?.setTag("skipped_reason", "pawtograder_push");
+    console.log(`Ignoring the workflow run for Pawtograder's own push to ${repository}@${sha}`);
+    // The response the action treats as finished without a submission or an error.
+    return {
+      grader_url: "",
+      grader_sha: "",
+      handout_notice: {
+        message: "Pawtograder made this push, so it is not graded as a submission. There is nothing to do here.",
+        assignments: []
+      }
+    };
+  }
+
   // If repository isn't a student repo, check if it's a handout (template) repo for any assignment(s)
   if (!repoData) {
     const { data: handoutAssignments, error: handoutLookupError } = await adminSupabase
@@ -742,7 +783,8 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
   };
   // Deletes a rejected submission (see safeCleanupRejectedSubmission). A failed cleanup is
   // reported to Sentry and the caller still throws the student's rejection reason; the row then
-  // stays inactive and ingestion_pending, so it is never graded.
+  // stays inactive and ingestion_pending, so it is never graded. For a group split's run it throws
+  // instead (see throwForSeedRetry).
   const cleanUpRejectedSubmission = async (rejectedSubmissionId: number) => {
     try {
       await safeCleanupRejectedSubmission({
@@ -758,7 +800,15 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
     } catch (cleanupErr) {
       console.error(cleanupErr);
       Sentry.captureException(cleanupErr, scope);
+      throwForSeedRetry();
     }
+  };
+  // The database didn't end a rejected submission. A group split's dispatch must then stay
+  // `ingesting`: once it is marked failed, the same attempt can't come back to end the submission.
+  // A 503 is no terminal rejection, so nothing marks it, and the action retries.
+  const throwForSeedRetry = () => {
+    if (!openSeedRun) return;
+    throw new UserVisibleError("This submission was rejected, but Pawtograder could not save that. Please retry.", 503);
   };
   // A run attempt whose submission failed required-files validation (ret_code 101) is final.
   const assertNotMissingFilesRejection = async (candidateSubmissionId: number) => {
@@ -784,6 +834,41 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
   // Set once this run is confirmed as an in-flight regrade preview; a failure
   // after that ends the reservation (see the catch below).
   let claimedPreview: { repositoryId: number; sha: string; generation: number } | null = null;
+  let preserveExistingGradingData = false;
+  // A file repair of a submission that is active or already has grading data
+  // (preserveExistingGradingData) never deletes, rejects or deactivates it. When a rejection check
+  // stops the repair, it still ends the lease the way a finished repair does, so the row is not
+  // left ingestion_pending with no way to finish. claim_submission_ingestion_lease does not mark
+  // such a row pending, but one that was pending before this run (backfilled, or left by an older
+  // run) still is. Best effort: on failure the lease is released in `finally` instead.
+  // Edge case: if an earlier crashed run left partial files and this run's cleanup removed them
+  // before the rejection, the row completes with no files. It keeps the grading data it already
+  // had (that is why it was preserved), the grading view shows no files, and the student's next
+  // push replaces it. That is preferred to leaving a graded row pending with no way to finish.
+  // For a group split's run, a failure throws instead (see throwForSeedRetry).
+  const finishPreservedRepair = async (repairedSubmissionId: number | undefined) => {
+    if (
+      repairedSubmissionId === undefined ||
+      !ingestionLeaseClaimed ||
+      ingestionLeaseSubmissionId !== repairedSubmissionId
+    ) {
+      return;
+    }
+    const { data: completed, error: completeError } = await adminSupabase.rpc("complete_submission_ingestion_lease", {
+      p_submission_id: repairedSubmissionId,
+      p_lease_token: ingestionLeaseToken,
+      p_activate_if_latest: false
+    });
+    if (completeError) {
+      Sentry.captureException(completeError, scope);
+      throwForSeedRetry();
+      return;
+    }
+    if (completed) endIngestionLease();
+  };
+  // The group split grading (refs/tags/pawtograder-seed/...) this run has claimed, until its outcome is recorded. A
+  // terminal failure meanwhile has to end it: see the catch below.
+  let openSeedRun: SeedRun | null = null;
   async function recordWorkflowRunError({ name, data, is_private }: { name: string; data: Json; is_private: boolean }) {
     if (!repoData) {
       throw new SecurityError(
@@ -833,6 +918,8 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
       if (!workflow_ref.includes(`.github/workflows/grade.yml`)) {
         throw new Error(`Invalid workflow, got ${workflow_ref}`);
       }
+      // Refuses a seed tag that is malformed or names another commit, before anything else looks at the run.
+      readSeedTag(decoded);
       // A stale grade.yml can still be running in a student repo whose assignment
       // no longer uses an autograder (the repo keeps its copy until the next
       // handout sync). github-repo-webhook records that push directly, so letting
@@ -1194,9 +1281,42 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         existingSubmission = existingSubRow;
       }
 
+      // A retry of the same run attempt keeps the staff bypasses: startCheckRun consumed the check
+      // run's triggered_by marker on the first attempt, so the persisted staff_triggered flag
+      // carries it.
+      const isManualStaffRun =
+        actorIsStaff || staffTriggeredBy !== null || Boolean(existingSubmission?.staff_triggered);
+      const run = classifyGradingRun({
+        isRegressionRerun,
+        ref: decoded.ref,
+        event_name: decoded.event_name,
+        sha,
+        isManualStaff: isManualStaffRun
+      });
+      scope?.setTag("grading_run_kind", run.kind);
+      const overriddenSeedTag = run.kind === "regression_rerun" ? readSeedTag(decoded) : null;
+      if (overriddenSeedTag) {
+        // The commit's check run is marked as a rerun, so this run grades that submission and never claims the split's
+        // dispatch. Say so on the split instead of leaving it to time out.
+        scope?.setTag("seed_overridden_by_rerun", "true");
+        // function-grants: service-role
+        const { error: overrideError } = await adminSupabase.rpc("seed_fail_workflow_run", {
+          p_seed_job_id: overriddenSeedTag.jobId,
+          p_generation: overriddenSeedTag.generation,
+          p_repository_id: repoData.id,
+          p_sha: sha,
+          p_error: `This commit is marked as an autograder rerun of submission ${rerunTargetSubmissionId}, so no submission was created for the copy.`
+        });
+        if (overrideError) Sentry.captureException(overrideError, scope);
+      }
+
       // Check if this is a NOT-GRADED submission (only when we have a real check run with commit message)
+      // Not for a group split: the instructor asked for the grading, whatever the student wrote (as PushDirectSubmission).
       const isNotGradedSubmission =
-        (hasRealCheckRun && checkRun.commit_message && checkRun.commit_message.toUpperCase().includes("#NOT-GRADED")) ||
+        (hasRealCheckRun &&
+          run.kind !== "seed" &&
+          checkRun.commit_message &&
+          checkRun.commit_message.toUpperCase().includes("#NOT-GRADED")) ||
         false;
 
       // A deadline-regrade preview is graded but never auto-activated. It is
@@ -1208,18 +1328,14 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
       // reservation it names is still in flight for this commit. That binds the
       // exemption to this run and to staging, instead of to a marker on the
       // commit's shared check run that any other run of the commit would read.
-      const previewRef =
-        decoded.event_name === "workflow_dispatch"
-          ? parsePreviewTagRef(decoded.ref)
-          : { isPreview: false, generation: null };
-      if (previewRef.isPreview) {
+      if (run.kind === "preview") {
         const claimedCandidate =
-          previewRef.generation === null
+          run.generation === null
             ? null
             : await adminSupabase.rpc("regrade_claim_preview_run", {
                 p_repository_id: repoData.id,
                 p_sha: sha,
-                p_generation: previewRef.generation
+                p_generation: run.generation
               });
         if (claimedCandidate?.error) {
           Sentry.captureException(claimedCandidate.error, scope);
@@ -1234,15 +1350,36 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
             400
           );
         }
-        claimedPreview = { repositoryId: repoData.id, sha, generation: previewRef.generation! };
+        claimedPreview = { repositoryId: repoData.id, sha, generation: run.generation! };
       }
       const isStagedSubmission = claimedPreview !== null;
       const stagedGeneration = claimedPreview?.generation ?? null;
-      // A retry of the same run attempt keeps the staff bypasses: startCheckRun consumed the check
-      // run's triggered_by marker on the first attempt, so the persisted staff_triggered flag
-      // carries it. Must stay before #1537's groups-only check below, which reads it.
-      const isStaffTriggeredSubmission =
-        actorIsStaff || staffTriggeredBy !== null || Boolean(existingSubmission?.staff_triggered) || isStagedSubmission;
+      // The grading of a group split, which an instructor asked for. seedCompletedSubmissionId: this same run attempt
+      // has already finished, and the response that said so was lost.
+      let seedRun: SeedRun | null = null;
+      let seedCompletedSubmissionId: number | null = null;
+      if (run.kind === "seed") {
+        seedRun = {
+          jobId: run.jobId,
+          generation: run.generation,
+          runId: Number.parseInt(run_id),
+          runAttempt: Number.parseInt(run_attempt)
+        };
+        scope?.setTag("seed_job_id", seedRun.jobId.toString());
+        scope?.setTag("seed_dispatch_generation", seedRun.generation.toString());
+        const claim = await claimSeedRun(adminSupabase, seedRun, { repositoryId: repoData.id, sha }, (error) => {
+          throwIfIngestionSchemaNotReady(error);
+          Sentry.captureException(error, scope);
+        });
+        seedCompletedSubmissionId = claim.completedSubmissionId;
+        if (seedCompletedSubmissionId === null) openSeedRun = seedRun;
+      }
+      // Must stay before #1537's groups-only check below, which reads it.
+      const { isStaffTriggered: isStaffTriggeredSubmission, consumesTrigger } = staffAuthorization({
+        kind: run.kind,
+        isManualStaff: isManualStaffRun,
+        hasTrigger: staffTriggeredBy !== null
+      });
       scope?.setTag("is_staged", isStagedSubmission.toString());
       if (stagedGeneration !== null) {
         scope?.setTag("staged_generation", stagedGeneration.toString());
@@ -1632,45 +1769,15 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
       }
 
       let reusedCompletedSubmission = false;
-      let preserveExistingGradingData = false;
-      // A file repair of a submission that is active or already has grading data
-      // (preserveExistingGradingData) never deletes, rejects or deactivates it. When a rejection check
-      // stops the repair, it still ends the lease the way a finished repair does, so the row is not
-      // left ingestion_pending with no way to finish. claim_submission_ingestion_lease does not mark
-      // such a row pending, but one that was pending before this run (backfilled, or left by an older
-      // run) still is. Best effort: on failure the lease is released in `finally` instead.
-      // Edge case: if an earlier crashed run left partial files and this run's cleanup removed them
-      // before the rejection, the row completes with no files. It keeps the grading data it already
-      // had (that is why it was preserved), the grading view shows no files, and the student's next
-      // push replaces it. That is preferred to leaving a graded row pending with no way to finish.
-      const finishPreservedRepair = async (repairedSubmissionId: number | undefined) => {
-        if (
-          repairedSubmissionId === undefined ||
-          !ingestionLeaseClaimed ||
-          ingestionLeaseSubmissionId !== repairedSubmissionId
-        ) {
-          return;
-        }
-        const { data: completed, error: completeError } = await adminSupabase.rpc(
-          "complete_submission_ingestion_lease",
-          {
-            p_submission_id: repairedSubmissionId,
-            p_lease_token: ingestionLeaseToken,
-            p_activate_if_latest: false
-          }
-        );
-        if (completeError) {
-          Sentry.captureException(completeError, scope);
-          return;
-        }
-        if (completed) endIngestionLease();
-      };
       if (!isRegressionRerun) {
         // Students' runs were checked before the deadline and the late-token spend.
-        if (isStaffTriggeredSubmission) {
+        // A group split's claim has checked its members, and completing it checks them again.
+        if (isStaffTriggeredSubmission && !seedRun) {
           await rejectPersonalRepoRunOfTeamMember();
         }
-        if (existingSubmission) {
+        if (seedCompletedSubmissionId !== null) {
+          reusedCompletedSubmission = true;
+        } else if (existingSubmission) {
           // Completed submissions can only be reused idempotently within 3 minutes; crashed pending
           // submissions remain recoverable once their ingestion lease expires.
           const createdAt = new Date(existingSubmission.created_at);
@@ -1707,7 +1814,9 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
               500
             );
           }
-          if (reuseLeaseStatus === "in_progress") {
+          // already_complete: a concurrent request of this attempt finished the split's submission after our claim. The
+          // retry's claim returns it.
+          if (reuseLeaseStatus === "in_progress" || (seedRun && reuseLeaseStatus === "already_complete")) {
             // Lease contention is a retryable concurrent delivery; return 409 without recording a
             // persistent workflow_run_error (which would have submission_id=NULL and survive even
             // after the winning worker succeeds).
@@ -2012,7 +2121,9 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         }
 
         // Create or reuse submission
-        if (existingSubmission) {
+        if (seedCompletedSubmissionId !== null) {
+          submission_id = seedCompletedSubmissionId;
+        } else if (existingSubmission) {
           // Reuse the existing submission ID
           submission_id = existingSubmission.id;
         } else {
@@ -2030,7 +2141,8 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
             isRegressionRerun,
             isStagedSubmission,
             checkRunId: checkRun?.id,
-            staffTriggeredBy,
+            // A group split's run leaves the marker for the staff run it was set for, as startCheckRun does below.
+            staffTriggeredBy: consumesTrigger ? staffTriggeredBy : null,
             refreshRow: async () => {
               const { data, error } = await adminSupabase
                 .from("autograder")
@@ -2074,7 +2186,8 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
               p_is_not_graded: isNotGradedSubmission,
               p_staff_triggered: isStaffTriggeredSubmission,
               p_is_staged: isStagedSubmission,
-              p_staged_generation: stagedGeneration ?? undefined
+              p_staged_generation: stagedGeneration ?? undefined,
+              p_seed_job_id: seedRun?.jobId
             }
           );
 
@@ -2095,7 +2208,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
                 .maybeSingle();
 
               if (!racedLookupError && racedExisting) {
-                if (!racedExisting.ingestion_pending && !isRegressionRerun) {
+                if (!racedExisting.ingestion_pending && !isRegressionRerun && !seedRun) {
                   await assertNotMissingFilesRejection(racedExisting.id);
                   submission_id = racedExisting.id;
                   reusedCompletedSubmission = true;
@@ -2121,6 +2234,25 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
               // finalized early after the check above.
               scope?.setTag("skipped_reason", "finalized_early");
               throw new UserVisibleError(FINALIZED_EARLY_SUBMISSION_ERROR_MESSAGE, 400);
+            } else if (seedRun && error?.details === "seed_job_mismatch") {
+              // Another request of this same attempt may have finished since the claim. Asking again tells: it returns
+              // that request's submission, or throws a 400 when the run was really replaced or has failed.
+              const again = await claimSeedRun(adminSupabase, seedRun, { repositoryId: repoData.id, sha }, (dbError) =>
+                Sentry.captureException(dbError, scope)
+              );
+              if (again.completedSubmissionId === null) {
+                skipWorkflowRunError = true;
+                scope?.setTag("submission_create_race", "seed_in_progress");
+                throw new UserVisibleError(
+                  "This submission is currently being ingested by another attempt. Please retry shortly.",
+                  409
+                );
+              }
+              // The dispatch is completed, so this request has nothing left to end.
+              openSeedRun = null;
+              submission_id = again.completedSubmissionId;
+              reusedCompletedSubmission = true;
+              scope?.setTag("submission_create_race", "seed_reused_completed");
             } else {
               throwIfIngestionSchemaNotReady(error);
               scope?.setTag("db_error", "submission_creation_failed");
@@ -2154,15 +2286,63 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         // `staffTriggeredBy !== null`. An instructor re-trigger re-sets
         // `triggered_by` via the manual trigger function, so retry still works.
         try {
-          // A preview did not set triggered_by, so it must not consume one that
+          // A preview or a group split did not set triggered_by, so it must not consume one that
           // an ordinary staff trigger of the same commit set for its own run.
-          await startCheckRun(adminSupabase, checkRun.id, staffTriggeredBy !== null && !isStagedSubmission);
+          await startCheckRun(adminSupabase, checkRun.id, consumesTrigger);
         } catch (error) {
           scope?.setTag("check_run_start_failed", "true");
           Sentry.captureException(error, scope);
           throw error;
         }
       }
+
+      // Ends the ingestion under the lease. Throws unless this run finished it.
+      const completeIngestion = async (finishedSubmissionId: number, activateIfLatest: boolean) => {
+        if (seedRun) {
+          const completion = await completeSeedIngestion(
+            adminSupabase,
+            seedRun,
+            finishedSubmissionId,
+            ingestionLeaseToken
+          );
+          if (completion.outcome === "rejected") {
+            scope?.setTag("rejected_reason", "seed_ingestion_not_completed");
+            if (completion.recorded) {
+              openSeedRun = null;
+              endIngestionLease();
+            }
+            // Another request of this attempt goes on, so this isn't an error of the run.
+            if (completion.error.status === 409) skipWorkflowRunError = true;
+            throw completion.error;
+          }
+          scope?.setTag("seed_completion", completion.reason);
+          openSeedRun = null;
+          endIngestionLease();
+          return;
+        }
+        const { data: completedLease, error: finalizePendingError } = await adminSupabase.rpc(
+          "complete_submission_ingestion_lease",
+          {
+            p_submission_id: finishedSubmissionId,
+            p_lease_token: ingestionLeaseToken,
+            p_activate_if_latest: activateIfLatest
+          }
+        );
+        if (finalizePendingError || !completedLease) {
+          const errToReport =
+            finalizePendingError ??
+            new Error(`Lost ingestion lease before completion for submission ${finishedSubmissionId}`);
+          Sentry.captureException(errToReport, scope);
+          throw new UserVisibleError(`Internal error: Failed to finalize submission ingestion: ${errToReport.message}`);
+        }
+        endIngestionLease();
+      };
+      // A damaged archive stays damaged, so it ends a group split's dispatch. Other runs report the error as it is.
+      const rejectUnreadableArchive = (error: unknown): never => {
+        if (!seedRun) throw error;
+        Sentry.captureException(error, scope);
+        throw new UserVisibleError("The archive of the submitted commit could not be read.", 400);
+      };
 
       try {
         // E2E load-test fast path: bypass GitHub entirely. When E2E_MOCK_GITHUB is set
@@ -2238,10 +2418,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
             throw new UserVisibleError("Grader config not found");
           }
           if (!config.grader_repo) {
-            throw new UserVisibleError(
-              "This assignment is not configured to use an autograder. Please let your instructor know that there is no grader repo configured for this assignment.",
-              400
-            );
+            throw new UserVisibleError(NO_GRADER_REPO_MESSAGE, 400);
           }
           const { download_link: grader_url, sha: grader_sha } = await handleGitHubApiCall(
             () => getRepoTarballURL(config.grader_repo!, undefined),
@@ -2341,24 +2518,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
             );
           }
 
-          const { data: completedLease, error: finalizePendingError } = await adminSupabase.rpc(
-            "complete_submission_ingestion_lease",
-            {
-              p_submission_id: submission_id,
-              p_lease_token: ingestionLeaseToken,
-              p_activate_if_latest: true
-            }
-          );
-          if (finalizePendingError || !completedLease) {
-            const errToReport =
-              finalizePendingError ??
-              new Error(`Lost ingestion lease before completion for submission ${submission_id}`);
-            Sentry.captureException(errToReport, scope);
-            throw new UserVisibleError(
-              `Internal error: Failed to finalize submission ingestion: ${errToReport.message}`
-            );
-          }
-          endIngestionLease();
+          await completeIngestion(submission_id, true);
 
           return {
             grader_url: "e2e-mock-grader-url",
@@ -2436,7 +2596,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           );
         }
 
-        const zip = await openZip.buffer(repo);
+        const zip = await openZip.buffer(repo).catch(rejectUnreadableArchive);
 
         // Second guard (zip-bomb / expansion): sum the central-directory
         // uncompressed sizes — no decompression — and reject before buffering
@@ -2459,7 +2619,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         const workflowFile = zip.files.find(
           (file: { path: string }) => stripTopDir(file.path) === ".github/workflows/grade.yml"
         );
-        const contents = await workflowFile?.buffer();
+        const contents = await workflowFile?.buffer().catch(rejectUnreadableArchive);
         if (!contents) {
           throw new UserVisibleError(
             "Failed to read workflow file in repository. Instructor: please be sure that the .github/workflows/grade.yml file is present and readable.",
@@ -2490,16 +2650,24 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         // Re-validate the reloaded config (including grader_repo and submissionFiles patterns)
         // immediately after reload and BEFORE file ingestion / submission activation so a config
         // change after preflight never activates an ungradeable submission.
-        const reloadedConfigCheck = validateReloadedAutograderConfig(config, { isRegressionRerun, isE2ERun });
+        // A group split's run needs its grader even in an E2E run: completing it makes its submission the active one and
+        // its dispatch `completed`, which nobody can retry.
+        const reloadedConfigCheck = validateReloadedAutograderConfig(config, {
+          isRegressionRerun,
+          isE2ERun: isE2ERun && !seedRun
+        });
         if (!reloadedConfigCheck.ok || !config) {
-          if (submission_id !== undefined && !preserveExistingGradingData) {
-            // Only delete a row inserted by this run; a reused pending submission keeps its
-            // ordinal, created_at, and staff_triggered flag for a later retry after config is fixed.
-            if (createdSubmissionIdThisRun === submission_id) {
-              await cleanUpRejectedSubmission(submission_id);
+          // The catch below withdraws a group split's submission, after it has checked the lease.
+          if (!seedRun) {
+            if (submission_id !== undefined && !preserveExistingGradingData) {
+              // Only delete a row inserted by this run; a reused pending submission keeps its
+              // ordinal, created_at, and staff_triggered flag for a later retry after config is fixed.
+              if (createdSubmissionIdThisRun === submission_id) {
+                await cleanUpRejectedSubmission(submission_id);
+              }
+            } else {
+              await finishPreservedRepair(submission_id);
             }
-          } else {
-            await finishPreservedRepair(submission_id);
           }
           throw new UserVisibleError(
             reloadedConfigCheck.ok ? "Grader config not found" : reloadedConfigCheck.problem,
@@ -2585,6 +2753,8 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
                 );
               }
               // The RPC ended the lease; the rejection below is still recorded against this submission.
+              // It also marked a group split's dispatch failed.
+              openSeedRun = null;
               endIngestionLease();
             } else {
               await finishPreservedRepair(submission_id);
@@ -2632,6 +2802,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
                 ingestErr.kind
               );
             }
+            if (isUnreadableArchiveError(ingestErr)) rejectUnreadableArchive(ingestErr);
             // Storage/DB write failures from the core surface as plain Errors;
             // wrap them as the same user-visible internal error the inline loop
             // used to throw so the workflow_run_error path is unchanged.
@@ -2678,24 +2849,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           // Mark ingestion complete once files are saved and all rejection checks have passed,
           // verifying we still own the ingestion lease and promoting the deferred submission to active.
           if (submission_id !== undefined) {
-            const { data: completedLease, error: finalizePendingError } = await adminSupabase.rpc(
-              "complete_submission_ingestion_lease",
-              {
-                p_submission_id: submission_id,
-                p_lease_token: ingestionLeaseToken,
-                p_activate_if_latest: !preserveExistingGradingData
-              }
-            );
-            if (finalizePendingError || !completedLease) {
-              const errToReport =
-                finalizePendingError ??
-                new Error(`Lost ingestion lease before completion for submission ${submission_id}`);
-              Sentry.captureException(errToReport, scope);
-              throw new UserVisibleError(
-                `Internal error: Failed to finalize submission ingestion: ${errToReport.message}`
-              );
-            }
-            endIngestionLease();
+            await completeIngestion(submission_id, !preserveExistingGradingData);
           }
 
           // Best-effort: build the code-symbol index that powers go-to-definition in the grading
@@ -2719,10 +2873,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           }
         }
         if (!config.grader_repo) {
-          throw new UserVisibleError(
-            "This assignment is not configured to use an autograder. Please let your instructor know that there is no grader repo configured for this assignment.",
-            400
-          );
+          throw new UserVisibleError(NO_GRADER_REPO_MESSAGE, 400);
         }
         const requestedGraderSha = isRegressionRerun ? (checkRun.requested_grader_sha ?? undefined) : undefined;
         const { download_link: grader_url, sha: grader_sha } = await handleGitHubApiCall(
@@ -2763,6 +2914,53 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         Sentry.captureException(failError, scope);
       }
     }
+    let seedFailureUnrecorded = false;
+    if (openSeedRun) {
+      const failedSeedRun: SeedRun = openSeedRun;
+      try {
+        // Before the error is recorded: a withdrawn submission can't have one attached.
+        const ended = await endFailedSeedRun(err, {
+          holdsLease: () => ingestionLeaseClaimed && submission_id !== undefined,
+          renewLease: async () => {
+            const { data, error } = await adminSupabase.rpc("renew_submission_ingestion_lease", {
+              p_submission_id: submission_id!,
+              p_lease_token: ingestionLeaseToken
+            });
+            if (error) throw error;
+            return data === true;
+          },
+          withdrawSubmission: async () => {
+            if (submission_id !== undefined && !preserveExistingGradingData) {
+              await cleanUpRejectedSubmission(submission_id);
+            } else {
+              await finishPreservedRepair(submission_id);
+            }
+          },
+          markFailed: (reason, { onlyIfUnclaimedSubmission }) =>
+            recordSeedDispatchOutcome(
+              adminSupabase,
+              {
+                kind: "record_dispatch_outcome",
+                seed_job_id: failedSeedRun.jobId,
+                dispatch_generation: failedSeedRun.generation,
+                status: "failed",
+                error: reason
+              },
+              { scope, onlyIfUnclaimedSubmission }
+            )
+        });
+        scope?.setTag("seed_dispatch_ended", ended);
+        seedFailureUnrecorded = ended === "unrecorded";
+        // The request that took over reports for the run, and can't clear an error that this one leaves.
+        if (ended === "taken_over") skipWorkflowRunError = true;
+      } catch (seedError) {
+        // Only a terminal rejection gets this far, and nothing has recorded it: the lease could not be checked, or the
+        // submission not withdrawn. The dispatch is still `ingesting`, so this must not be answered as terminal.
+        seedFailureUnrecorded = true;
+        console.error(seedError);
+        Sentry.captureException(seedError, scope);
+      }
+    }
     // Record workflow_run_error WHILE still holding the ingestion lease (verifying lease ownership
     // first so a timed-out worker cannot attach a stale error to a newer retry's submission),
     // deleting a newly inserted unfinished submission first on terminal 4xx errors (#1288), and
@@ -2770,7 +2968,9 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
     // errors, and finish before this error insert lands.
     const errorStatus = err instanceof UserVisibleError || err instanceof SecurityError ? err.status : undefined;
     await runFailureCleanupAndRecordError({
-      createdSubmissionId: createdSubmissionIdThisRun,
+      // While a group split's dispatch is open, endFailedSeedRun above has decided: it withdrew the submission, or left
+      // it for the retry of this attempt.
+      createdSubmissionId: openSeedRun ? undefined : createdSubmissionIdThisRun,
       errorStatus,
       initialSkipWorkflowRunError: skipWorkflowRunError,
       getSubmissionId: () => submission_id,
@@ -2838,6 +3038,13 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         }
       }
     });
+    if (seedFailureUnrecorded) {
+      // The dispatch is still `ingesting`, so the same attempt may claim it again, fail the same way and record that.
+      throw new UserVisibleError(
+        `This submission was rejected, but Pawtograder could not save that. Please retry. ${(err as UserVisibleError).details}`,
+        503
+      );
+    }
     throw err;
   }
 }

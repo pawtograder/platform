@@ -21,10 +21,23 @@ const SHA_RE = /^[0-9a-f]{40}$/;
  */
 const REPO_FULL_NAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
 
+/**
+ * Forgejo allows `_` and `.` in an owner, which GitHub doesn't. A leading `-` is refused because it
+ * would read as an option, and `.`/`..` because they are path traversal.
+ */
+const FORGEJO_REPO_FULL_NAME_RE = /^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99}$/;
+
+/** `import/<slug>` for copied student work, `archive/pre-split-job-<id>` for a backup. */
+const TRANSITION_BRANCH_RE =
+  /^(?:import\/[a-z0-9](?:[a-z0-9-]{0,118}[a-z0-9])?|archive\/pre-split-job-[1-9][0-9]{0,18})$/;
+
 const SYNC_BRANCH_RE = /^sync-to-[0-9a-f]{7}$/;
 
-/** A local tracking ref the engine may fetch `main` into, such as `refs/remotes/student/main`. */
-const TRACKING_REF_RE = /^refs\/remotes\/[a-z][a-z0-9-]{0,31}\/main$/;
+/**
+ * A local tracking ref the engine may fetch a branch into: `refs/remotes/<name>/main`, or
+ * `refs/remotes/<name>/default` for a default branch whose real name was read from the remote.
+ */
+const TRACKING_REF_RE = /^refs\/remotes\/[a-z][a-z0-9-]{0,31}\/(?:main|default)$/;
 
 /** Blob modes the engine writes into an index. Gitlinks are dropped upstream (§5.3). */
 export const INDEX_BLOB_MODES = ["100644", "100755", "120000"] as const;
@@ -50,7 +63,40 @@ export function validateRepoFullName(value: unknown, field = "repository"): stri
   return value;
 }
 
-/** The only branch the engine ever writes: `sync-to-` plus 7 lowercase hex characters. */
+/** `owner/repo` on Forgejo. */
+export function validateForgejoRepoFullName(value: unknown, field = "repository"): string {
+  if (typeof value !== "string" || !FORGEJO_REPO_FULL_NAME_RE.test(value)) {
+    throw new InvalidSyncInputError(field, value, "must be owner/repo");
+  }
+  if (value.split("/").some((segment) => segment === "." || segment === "..")) {
+    throw new InvalidSyncInputError(field, value, "neither segment may be . or ..");
+  }
+  return value;
+}
+
+/** A branch that repository seeding creates. */
+export function validateTransitionBranch(value: unknown, field = "branch"): string {
+  if (typeof value !== "string" || !TRANSITION_BRANCH_RE.test(value)) {
+    throw new InvalidSyncInputError(field, value, "must be import/<slug> or archive/pre-split-job-<id>");
+  }
+  return value;
+}
+
+/**
+ * The short name of a default branch, as the remote reports it. Narrower than
+ * `git check-ref-format`: no refspec, glob or revision syntax can appear in it.
+ */
+export function validateBranchName(value: unknown, field = "branch"): string {
+  const ok =
+    typeof value === "string" &&
+    /^[A-Za-z0-9_][A-Za-z0-9._/+#-]{0,199}$/.test(value) &&
+    value.split("/").every((s) => s !== "" && !s.startsWith(".") && !s.endsWith(".") && !s.endsWith(".lock")) &&
+    !value.includes("..");
+  if (!ok) throw new InvalidSyncInputError(field, value, "is not a supported branch name");
+  return value as string;
+}
+
+/** The handout sync's only branch: `sync-to-` plus 7 lowercase hex characters. */
 export function validateSyncBranch(value: unknown, field = "branch"): string {
   if (typeof value !== "string" || !SYNC_BRANCH_RE.test(value)) {
     throw new InvalidSyncInputError(field, value, "must be sync-to-<7 lowercase hex>");
@@ -74,7 +120,7 @@ export function validateLeaseExpectation(value: unknown, field = "lease expectat
 
 export function validateTrackingRef(value: unknown, field = "tracking ref"): string {
   if (typeof value !== "string" || !TRACKING_REF_RE.test(value)) {
-    throw new InvalidSyncInputError(field, value, "must be refs/remotes/<name>/main");
+    throw new InvalidSyncInputError(field, value, "must be refs/remotes/<name>/main or /default");
   }
   return value;
 }
@@ -160,6 +206,22 @@ export function validateGitDate(value: unknown, field = "date"): string {
 export function validateToken(value: unknown): string {
   if (typeof value !== "string" || !/^[A-Za-z0-9_.-]{1,512}$/.test(value)) {
     throw new InvalidSyncInputError("token", "(redacted)", "has unexpected characters or length");
+  }
+  return value;
+}
+
+/** A Forgejo login. It precedes the `:` in a basic-auth credential, so it can't contain one. */
+export function validateAuthUsername(value: unknown): string {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99}$/.test(value)) {
+    throw new InvalidSyncInputError("git username", "(redacted)", "has unexpected characters or length");
+  }
+  return value;
+}
+
+/** A Forgejo token or password. It is base64-encoded into the header; printable ASCII keeps btoa valid. */
+export function validateAuthSecret(value: unknown): string {
+  if (typeof value !== "string" || !/^[\x21-\x7e]{1,512}$/.test(value)) {
+    throw new InvalidSyncInputError("git credential", "(redacted)", "must be 1-512 printable ASCII characters");
   }
   return value;
 }

@@ -178,6 +178,28 @@ edgeFunctions:
     enabled: true
     mockGitHub: true
 
+# ----- Git worker (docs/operations/handout-sync-worker.md) ---------------------
+# preview.yml builds the worker's image for a PR only when this file enables it.
+# It runs from the default branch, so enable this in a PR of its own once that
+# build has merged there: before that the image doesn't exist, and `helm --wait`
+# fails. A preview has no real GitHub App, so jobs that need GitHub fail here.
+handoutSyncWorker:
+  enabled: false
+  replicas: 1
+  # 1 job x 3 x 512 MiB = 1.5 GiB, in the 2 GiB above the eviction mark.
+  concurrency: 1
+  maxRepoKib: 524288
+  workSizeLimit: 5Gi
+  resources:
+    requests: { cpu: "50m", memory: "256Mi" }
+    # Above workSizeLimit + tmpSizeLimit. Without a limit here, the preview
+    # LimitRange sets 2Gi, below the chart's request, and the pod is refused.
+    limits: { cpu: "1", memory: "1Gi", ephemeral-storage: "6Gi" }
+  networkPolicy:
+    # PLACEHOLDERS: confirm the cluster's real pod and service ranges first, or
+    # set cilium.enabled (docs/operations/handout-sync-worker.md).
+    clusterCIDRs: ["10.244.0.0/16", "10.96.0.0/12"]
+
 # Migration drift handling: previews are ephemeral, so when somebody
 # edits an already-applied migration we'd rather wipe + replay than fail
 # the deploy. Never set this in prod values.

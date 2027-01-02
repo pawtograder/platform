@@ -415,6 +415,9 @@ handoutSyncWorker:
   secretSources:
     github: pawtograder-github-app
     sentry: pawtograder-sentry
+    # FORGEJO_WORKER_USERNAME and FORGEJO_WORKER_TOKEN. Nothing syncs this Secret
+    # yet; until it exists, Forgejo repository seeds fail and GitHub is unaffected.
+    forgejo: pawtograder-forgejo-git-worker
   # Before enabling, set `allowNet.sentry` to the staging Sentry DSN ingest
   # host:port (e.g. "o123.ingest.us.sentry.io:443") so Deno's --allow-net
   # permits worker error reporting (and add the same host to

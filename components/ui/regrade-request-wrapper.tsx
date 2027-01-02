@@ -16,6 +16,7 @@ import {
   useRubricCheck,
   useRubricCriteria
 } from "@/hooks/useAssignment";
+import { useIsSubmissionGroupArchived } from "@/hooks/useArchivedAssignmentGroups";
 import { useCapability, useClassProfiles, useIsGraderOrInstructor, useIsInstructor } from "@/hooks/useClassProfiles";
 import { useProfileRole } from "@/hooks/useCourseController";
 import {
@@ -1166,7 +1167,9 @@ export default function RegradeRequestWrapper({
   const isInstructor = useIsInstructor();
   // Resolving and commenting as staff follow handle_regrades (#1010). Closing an escalated request
   // and editing points stay instructor-only.
-  const canHandleRegrades = useCapability("handle_regrades");
+  // Nobody can change an archived group's regrade requests (#1278).
+  const isGroupArchived = useIsSubmissionGroupArchived();
+  const canHandleRegrades = useCapability("handle_regrades") && !isGroupArchived;
   const graderPseudonymousMode = useGraderPseudonymousMode();
   // Use public profile for staff when pseudonymous grading is enabled
   const authorProfileId = isGraderOrInstructor && graderPseudonymousMode ? public_profile_id : private_profile_id;
@@ -1196,7 +1199,8 @@ export default function RegradeRequestWrapper({
 
   // Show comment form for active states (opened, escalated). Students comment on their own requests;
   // staff need handle_regrades.
-  const showCommentForm = regradeRequest.status !== "closed" && (canHandleRegrades || !isGraderOrInstructor);
+  const showCommentForm =
+    !isGroupArchived && regradeRequest.status !== "closed" && (canHandleRegrades || !isGraderOrInstructor);
 
   const handleSubmitComment = async (commentText: string) => {
     if (!regradeRequest?.id) return;
@@ -1356,7 +1360,7 @@ export default function RegradeRequestWrapper({
                         <>
                           Resolved {formatRelative(regradeRequest.resolved_at, new Date())} by {resolver?.name}, new
                           score:{" "}
-                          {isInstructor && !isDetachedFromTarget ? (
+                          {isInstructor && !isDetachedFromTarget && !isGroupArchived ? (
                             <EditablePoints
                               points={regradeRequest.resolved_points}
                               regradeRequestId={regradeRequest.id}
@@ -1414,7 +1418,7 @@ export default function RegradeRequestWrapper({
                         <>
                           Closed {formatRelative(regradeRequest.closed_at, new Date())} by {closer?.name}, final score:{" "}
                           {/* Note: Instructors always sign final decisions with their real identity */}
-                          {isInstructor && !isDetachedFromTarget ? (
+                          {isInstructor && !isDetachedFromTarget && !isGroupArchived ? (
                             <EditablePoints
                               points={regradeRequest.closed_points}
                               isAdditive={rubricCriteria?.is_additive ?? true}
@@ -1506,7 +1510,7 @@ export default function RegradeRequestWrapper({
               )}
 
               {/* Escalate Button for resolved status + student */}
-              {regradeRequest.status === "resolved" && !isGraderOrInstructor && (
+              {regradeRequest.status === "resolved" && !isGraderOrInstructor && !isGroupArchived && (
                 <EscalateRequestDialog
                   isOpen={isEscalateDialogOpen}
                   onOpenChange={setIsEscalateDialogOpen}
@@ -1517,7 +1521,7 @@ export default function RegradeRequestWrapper({
 
               {/* Close Button for escalated status + instructor */}
               {/* Note: Instructors always sign final decisions with their real identity (private_profile_id) */}
-              {regradeRequest.status === "escalated" && isInstructor && (
+              {regradeRequest.status === "escalated" && isInstructor && !isGroupArchived && (
                 <CloseRequestPopover
                   initialPoints={regradeRequest.initial_points}
                   resolvedPoints={regradeRequest.resolved_points}

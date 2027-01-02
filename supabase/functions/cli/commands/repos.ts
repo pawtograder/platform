@@ -96,6 +96,7 @@ async function fetchRepositoriesForAssignment(
   });
 }
 
+/** Names of the assignment's active groups. An archived group's name can also belong to an active one. */
 async function fetchGroupIdToName(assignmentId: number): Promise<Map<number, string>> {
   const supabase = getAdminClient();
   const rows = await pageAll<{ id: number; name: string }>(
@@ -104,6 +105,7 @@ async function fetchGroupIdToName(assignmentId: number): Promise<Map<number, str
         .from("assignment_groups")
         .select("id, name")
         .eq("assignment_id", assignmentId)
+        .is("archived_at", null)
         .order("id", { ascending: true }),
     "assignment_groups"
   );
@@ -339,7 +341,7 @@ async function handleCrossAssignmentCopyContext(
       if (sourceRepo.assignment_group_id != null && !sourceGroupNames.has(sourceRepo.assignment_group_id)) {
         errors.push({
           source_repository: sourceRepo.repository,
-          reason: `assignment_group_id ${sourceRepo.assignment_group_id} has no assignment_groups row on source`
+          reason: `assignment_group_id ${sourceRepo.assignment_group_id} has no active assignment_groups row on source`
         });
       } else if (sourceRepo.assignment_group_id != null) {
         errors.push({ source_repository: sourceRepo.repository, reason: "assignment group name is empty" });

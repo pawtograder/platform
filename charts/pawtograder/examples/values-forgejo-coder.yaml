@@ -64,6 +64,17 @@ forgejo:
         MINIO_LOCATION: us-east-1
         MINIO_BASE_PATH: forgejo/
 
+# The git worker (docs/operations/handout-sync-worker.md). Once enabled, the chart gives it Forgejo's
+# in-release address, network access to it, and the account in this Secret.
+handoutSyncWorker:
+  enabled: false
+  secretSources:
+    forgejo: pawtograder-forgejo-git-worker # keys FORGEJO_WORKER_USERNAME, FORGEJO_WORKER_TOKEN
+  networkPolicy:
+    # PLACEHOLDERS: confirm the cluster's real pod and service ranges first, or
+    # set cilium.enabled (docs/operations/handout-sync-worker.md).
+    clusterCIDRs: ["10.244.0.0/16", "10.96.0.0/12"]
+
 # Enable the runner after Forgejo is up: it needs the token Secrets below.
 forgejoRunner:
   enabled: true

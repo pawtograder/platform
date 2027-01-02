@@ -10,6 +10,7 @@ import { useAssignmentController } from "@/hooks/useAssignment";
 import { useClassProfiles, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
 import { useAssignmentDueDate, useCourse, useCourseController } from "@/hooks/useCourseController";
 import { isRejectedPushDirectSubmission } from "@/lib/commitHistory";
+import { useIsSubmissionGroupArchived } from "@/hooks/useArchivedAssignmentGroups";
 import { activateSubmission } from "@/lib/edgeFunctions";
 import { graderResultIndicatesFailure } from "@/lib/graderResultStatus";
 import { displayedGradingScore, GradedSubmissionSummary, submissionHref } from "@/lib/studentSubmissionFeedback";
@@ -599,8 +600,10 @@ export function SubmissionSwitcher({
     assignmentGroupId: submission.assignment_group_id || undefined
   });
   const pastDue = Boolean(dueDate && TZDate.tz(tz).getTime() > dueDate.getTime());
-  // Students choose their graded submission only until the due date; staff can at any time.
-  const canActivate = isStaff || (!pastDue && !isReadOnly);
+  const isGroupArchived = useIsSubmissionGroupArchived();
+  // Students choose their graded submission only until the due date; staff can at any time. Nobody can for an
+  // archived group: submission_set_active refuses it.
+  const canActivate = !isGroupArchived && (isStaff || (!pastDue && !isReadOnly));
   // An individual submission whose owner has since joined a group can no longer be made active.
   const ownerGroup = useOwnerAssignmentGroupMembership({
     assignmentId: submission.assignment_id,
@@ -657,11 +660,13 @@ export function SubmissionSwitcher({
           {ownerGroupCheckFailed && <OwnerGroupMembershipCheckFailed onRetry={ownerGroup.retry} />}
           <Box px={3} py={2} bg="bg.subtle">
             <Text fontSize="xs" color="fg.muted">
-              {isStaff
-                ? "The active submission is the one that is graded."
-                : pastDue
-                  ? "The due date has passed, so your active submission can no longer be changed."
-                  : "Your active submission is the one that is graded. You can change it until the due date."}
+              {isGroupArchived
+                ? "This group is archived, so its active submission can no longer be changed."
+                : isStaff
+                  ? "The active submission is the one that is graded."
+                  : pastDue
+                    ? "The due date has passed, so your active submission can no longer be changed."
+                    : "Your active submission is the one that is graded. You can change it until the due date."}
             </Text>
           </Box>
         </PopoverBody>

@@ -8,7 +8,13 @@ export type GitHubAsyncMethod =
   | "sync_repo_to_handout"
   | "fetch_repo_analytics"
   | "setup_handout_repo"
-  | "setup_solution_repo";
+  | "setup_solution_repo"
+  | "seed_repo_from_source";
+
+/** Read only from the `repository_seed` queue. Everything else about the job is on its `repository_seed_jobs` row. */
+export type SeedRepoFromSourceArgs = {
+  seed_job_id: number;
+};
 
 export type SyncTeamArgs = {
   org: string;
@@ -167,7 +173,8 @@ export type GitHubAsyncArgs =
   | RerunAutograderArgs
   | SyncRepoToHandoutArgs
   | FetchRepoAnalyticsArgs
-  | SetupAssignmentRepoArgs;
+  | SetupAssignmentRepoArgs
+  | SeedRepoFromSourceArgs;
 
 /**
  * Envelope for `pgmq` jobs consumed by `github-async-worker` / `handout-sync-worker`.
@@ -182,6 +189,8 @@ export type GitHubAsyncEnvelope = {
   debug_id?: string;
   log_id?: number;
   repo_id?: number; // Repository ID for create_repo operations
+  /** On `repository_seed` messages, the same id as in `args`. `seed_worker_dead_letter` reads it. */
+  seed_job_id?: number;
   retry_count?: number;
   /**
    * Set by queue_repository_syncs on the plan-only copy of a `sync_repo_to_handout` it sends to

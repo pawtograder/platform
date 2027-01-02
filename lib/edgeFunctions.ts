@@ -116,7 +116,7 @@ export async function assignmentGroupLeave(params: { assignment_id: number }, su
   return await invokeEdgeFunction<{ message: string }>(supabase, "assignment-group-leave", { body: params });
 }
 export async function assignmentGroupApproveRequest(
-  params: { join_request_id: number; course_id: number },
+  params: { join_request_id: number; course_id: number; assignment_group_id?: number },
   supabase: SupabaseClient<Database>
 ) {
   return await invokeEdgeFunction<{ message: string }>(supabase, "assignment-group-approve-request", { body: params });
@@ -684,6 +684,19 @@ export async function repositoryListCommits(
     "repository-list-commits",
     { body: params }
   );
+}
+
+/**
+ * The default branch heads of up to 100 repositories of one assignment, on GitHub or Forgejo (#1278). For
+ * instructors and platform administrators. Refused when one of them belongs to another assignment.
+ */
+export async function repositoryHeadInfo(
+  params: FunctionTypes.RepositoryHeadInfoRequest,
+  supabase: SupabaseClient<Database>
+) {
+  return await invokeEdgeFunction<FunctionTypes.RepositoryHeadInfoResponse>(supabase, "repository-head-info", {
+    body: params
+  });
 }
 
 /**

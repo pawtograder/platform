@@ -192,7 +192,14 @@ gitTest("§5.3: a handout path that is not valid UTF-8 is terminal non_utf8_path
     const e = await assertRejects(
       () =>
         withSyncJob(ctx, (job) =>
-          job.analyze({ templateRepo: T, fromSha: F, toSha: H, syncedRepoSha: S, repoFullName: R })
+          job.analyze({
+            templateRepo: T,
+            fromSha: F,
+            toSha: H,
+            syncedRepoSha: S,
+            repoFullName: R,
+            defaultBranch: "main"
+          })
         ),
       GitSyncTerminalError
     );
@@ -215,7 +222,14 @@ gitTest("§5.3: a student path that is not valid UTF-8 is ignored, not decoded l
       { "a.txt": "a\n" },
       { rawPaths: [{ pathBytes: new Uint8Array([0xff, 0x2e, 0x74, 0x78, 0x74]), content: "mine\n" }] }
     );
-    const a = await analyze(fx, { templateRepo: T, fromSha: F, toSha: H, syncedRepoSha: S, repoFullName: R });
+    const a = await analyze(fx, {
+      templateRepo: T,
+      fromSha: F,
+      toSha: H,
+      syncedRepoSha: S,
+      repoFullName: R,
+      defaultBranch: "main"
+    });
     assertEquals(verdicts(a.files), { "a.txt": "modified - write" });
     assert(a.ctx.events.some((e) => e.msg === "ls-tree entries with non-UTF-8 paths ignored" && e.count === 1));
   });
@@ -321,7 +335,8 @@ gitTest("§5.1: concurrent jobs on one template never fetch into its cache at th
             fromSha: revisions[0],
             toSha: revisions[i + 1],
             syncedRepoSha: null,
-            repoFullName: s.fullName
+            repoFullName: s.fullName,
+            defaultBranch: "main"
           },
           {
             templateCache: cache,
@@ -390,7 +405,7 @@ gitTest("§5.1: an unfetchable F is a retryable HandoutBaseUnfetchableError, not
     const e = await assertRejects(
       () =>
         withSyncJob(ctx, (job) =>
-          job.plan({ templateRepo: T, fromSha: F, toSha: H, syncedRepoSha: S, repoFullName: R })
+          job.plan({ templateRepo: T, fromSha: F, toSha: H, syncedRepoSha: S, repoFullName: R, defaultBranch: "main" })
         ),
       HandoutBaseUnfetchableError
     );
@@ -423,7 +438,14 @@ gitTest("§5.1: a rewritten handout history is diffed tree to tree", async () =>
     await template.setRef("refs/heads/main", H);
     const student = await fx.createRepo(R);
     const S = await student.commitOn("main", before);
-    const a = await analyze(fx, { templateRepo: T, fromSha: F, toSha: H, syncedRepoSha: S, repoFullName: R });
+    const a = await analyze(fx, {
+      templateRepo: T,
+      fromSha: F,
+      toSha: H,
+      syncedRepoSha: S,
+      repoFullName: R,
+      defaultBranch: "main"
+    });
     assertEquals(verdicts(a.files), {
       "dropped.txt": "removed - write",
       "reverted.txt": "modified - write"
@@ -480,12 +502,13 @@ gitTest("§5.2: an unfetchable S falls back to the head of main and is tagged", 
   });
 });
 
-gitTest("§5.2: a student repo with no main is terminal and never takes the head fallback", async () => {
+gitTest("§5.2: a student repo without its default branch is terminal and never takes the head fallback", async () => {
   for (const variant of ["empty", "trunk"] as const) {
     await GitFixture.with(async (fx) => {
       const template = await fx.createRepo(T);
       const F = await template.commitOn("main", { "a.txt": "a\n" });
       const H = await template.commitOn("main", { "a.txt": "b\n" });
+      // `main` isn't there, whatever the metadata says.
       const student = await fx.createRepo(R, { defaultBranch: "trunk" });
       let S = "e".repeat(40);
       if (variant === "trunk") S = await student.commitOn("trunk", { "a.txt": "a\n" });
@@ -493,12 +516,19 @@ gitTest("§5.2: a student repo with no main is terminal and never takes the head
       const e = await assertRejects(
         () =>
           withSyncJob(ctx, (job) =>
-            job.analyze({ templateRepo: T, fromSha: F, toSha: H, syncedRepoSha: S, repoFullName: R })
+            job.analyze({
+              templateRepo: T,
+              fromSha: F,
+              toSha: H,
+              syncedRepoSha: S,
+              repoFullName: R,
+              defaultBranch: "main"
+            })
           ),
         GitSyncTerminalError
       );
       assertEquals([variant, e.reason], [variant, "student_repo_has_no_main"]);
-      assertEquals(spawnsTo(ctx, fx, R, "fetch").length, 1, `${variant}: only the main fetch may run`);
+      assertEquals(spawnsTo(ctx, fx, R, "fetch").length, 1, `${variant}: only the fetch of the default branch may run`);
     });
   }
 });
@@ -513,7 +543,14 @@ gitTest("parity: initial sync (F null) into a pristine repo writes everything", 
     const H = await template.commitOn("main", { "src/a.ts": "a\n", "img.png": binary(4) });
     const student = await fx.createRepo(R);
     const S = await student.commitOn("main", { "NOTES.md": "mine\n" });
-    const a = await analyze(fx, { templateRepo: T, fromSha: null, toSha: H, syncedRepoSha: S, repoFullName: R });
+    const a = await analyze(fx, {
+      templateRepo: T,
+      fromSha: null,
+      toSha: H,
+      syncedRepoSha: S,
+      repoFullName: R,
+      defaultBranch: "main"
+    });
     assertEquals(a.tags.sync_without_handout_history, "true");
     assertEquals(a.handoutBeforeTree, EMPTY_TREE_SHA);
     assertEquals(verdicts(a.files), { "img.png": "added - write", "src/a.ts": "added - write" });
@@ -527,7 +564,14 @@ gitTest("parity: initial sync into a repo with colliding paths leaves every coll
     const student = await fx.createRepo(R);
     // Even a byte-identical file is theirs: with no handout history nothing says where it came from.
     const S = await student.commitOn("main", { "src/a.ts": "mine\n", "same.txt": "same\n" });
-    const a = await analyze(fx, { templateRepo: T, fromSha: null, toSha: H, syncedRepoSha: S, repoFullName: R });
+    const a = await analyze(fx, {
+      templateRepo: T,
+      fromSha: null,
+      toSha: H,
+      syncedRepoSha: S,
+      repoFullName: R,
+      defaultBranch: "main"
+    });
     assertEquals(verdicts(a.files), {
       "new.txt": "added - write",
       "same.txt": "added only_in_your_repo skip",
@@ -911,7 +955,14 @@ gitTest("a collected baseline the template still has falls back to main, not to 
     await student.setRef("refs/heads/main", M);
     await student.gc();
     assertEquals(await student.hasObject(F), false);
-    const a = await analyze(fx, { templateRepo: T, fromSha: F, toSha: H, syncedRepoSha: F, repoFullName: R });
+    const a = await analyze(fx, {
+      templateRepo: T,
+      fromSha: F,
+      toSha: H,
+      syncedRepoSha: F,
+      repoFullName: R,
+      defaultBranch: "main"
+    });
     assertEquals(a.baselineSha, M);
     assertEquals(a.tags.sync_baseline_unreachable, "true");
   });

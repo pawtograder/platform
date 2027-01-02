@@ -71,14 +71,19 @@ function redactUrlUserinfo(text: string): string {
 
 /**
  * Returns `text` with every credential-shaped substring replaced. `knownSecrets` are removed
- * verbatim first, so a token that matches no pattern (a test token, a future format) is still
- * caught when the caller supplied it.
+ * verbatim first, so a token that matches no pattern (a test token, a Forgejo password) is still
+ * caught when the caller supplied it. Any non-empty secret is removed, however short: an operator
+ * can configure a short Forgejo password, and garbled output is better than a leaked one.
+ *
+ * One pass over an alternation, longest first. A secret that contains another is therefore removed
+ * whole, and a short secret can't match inside a marker written for an earlier one.
  */
 export function redactSecrets(text: string, knownSecrets: readonly string[] = []): string {
   let out = text;
-  for (const secret of knownSecrets) {
-    // Short strings would redact ordinary words. Real tokens and headers are far longer.
-    if (secret.length >= 8) out = out.split(secret).join(REDACTED);
+  const secrets = [...new Set(knownSecrets)].filter((s) => s.length > 0).sort((a, b) => b.length - a.length);
+  if (secrets.length > 0) {
+    const literal = secrets.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+    out = out.replace(new RegExp(literal, "g"), REDACTED);
   }
   for (const [pattern, replacement] of PATTERNS) out = out.replace(pattern, replacement);
   return redactUrlUserinfo(out);

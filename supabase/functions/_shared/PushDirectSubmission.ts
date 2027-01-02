@@ -18,7 +18,8 @@ import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import micromatch from "npm:micromatch";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { resolveEmptySubmissionVerdict } from "./emptySubmissionVerdict.ts";
-import { END_TO_END_REPO_PREFIX } from "./GitHubWrapper.ts";
+import { forgejoConfig, getDefaultBranchHeadSha as getForgejoHeadSha } from "./ForgejoWrapper.ts";
+import { END_TO_END_REPO_PREFIX, getDefaultBranchHeadSha as getGitHubHeadSha } from "./GitHubWrapper.ts";
 import { isGroupsOnlyIndividualSubmissionRejected } from "./groupSubmissionPolicy.ts";
 import { deleteRejectedSubmissionReviewAssignments } from "./rejectedSubmissionCleanup.ts";
 import type { PawtograderConfig } from "./PawtograderYml.d.ts";
@@ -35,6 +36,9 @@ import { buildTooLargeErrorName } from "./tooLargeErrorName.ts";
 type RepositoryRow = Database["public"]["Tables"]["repositories"]["Row"];
 
 /** The push being recorded, in the terms both hosts can supply. */
+/** How often a push whose submission does not exist yet is tried while other pushes of the submitter are recorded. */
+const MAX_CREATE_ATTEMPTS = 4;
+
 export type PushDirectPush = {
   /** Which host the repository is on, so its files are downloaded from there. */
   provider: GitProviderName;
@@ -50,6 +54,12 @@ export type PushDirectPush = {
    * `git commit --date` said.
    */
   pushedAt: Date | null;
+  /**
+   * The same for every delivery of this push, and for no other push (`pushEventId`). One that starts with `unstamped:`
+   * can also name a later push of the same commits (`forgejoPushEventId`), and the promotion RPC allows for that. Null
+   * when the payload can't tell such pushes apart: each delivery then counts as a push of its own.
+   */
+  eventId: string | null;
   /**
    * The repository's current default-branch head, or undefined when it can't be known (the E2E
    * GitHub stub). Throws when the lookup fails, so the delivery is retried instead of guessed.
@@ -231,20 +241,32 @@ export async function createPushDirectSubmission(
   // can be a GitHub repository and a different Forgejo one. Matching on the name alone let a
   // Forgejo push find a GitHub submission for the same name and sha and skip, promote or delete it.
   // submissions_repository_id_sha_run_unique carries the same key, so the insert below agrees.
-  const { data: existing, error: existingErr } = await adminSupabase
-    .from("submissions")
-    .select("id, is_active, is_not_graded, is_staged, ingestion_pending, created_at")
-    .eq("repository_id", studentRepo.id)
-    .eq("repository", repoName)
-    .eq("sha", sha)
-    .eq("run_number", 0)
-    .eq("run_attempt", 0)
-    .limit(1)
-    .maybeSingle();
+  //
+  // If the submission is active and this push will be recorded below, the same transaction notes the push. Staff may
+  // choose another submission at any time after it, and another delivery of this push can then find this one inactive and
+  // reach promote_push_direct_submission first. The note tells that function to leave what staff chose. A late push is
+  // not recorded, so it leaves no note.
+  // function-grants: service-role
+  const { data: existingRows, error: existingErr } = await adminSupabase.rpc(
+    "lookup_push_direct_submission_for_event",
+    {
+      p_assignment_id: studentRepo.assignment_id,
+      p_repository_id: studentRepo.id,
+      p_repository: repoName,
+      p_sha: sha,
+      p_assignment_group_id: studentRepo.assignment_group_id ?? undefined,
+      p_profile_id: studentRepo.profile_id ?? undefined,
+      p_push_event_id: push.eventId ?? undefined,
+      p_record_intent: Boolean(push.eventId) && !isLate,
+      p_bypass_early_finalization: Boolean(actorIsStaffOwner)
+    }
+  );
   if (existingErr) {
+    scope.setTag("push_direct_lookup_failed", "true");
     Sentry.captureException(existingErr, scope);
     throw existingErr;
   }
+  const existing = existingRows?.[0] ?? null;
   // Whether the row is a completed submission is read from `ingestion_pending` alone. It is set on
   // insert and cleared only once the files and the verdict (accepted, or retained as a rejection) are
   // written; cleanupPushDirectSubmission and a failed deactivateRejectedSubmission set it again in the
@@ -518,6 +540,31 @@ export async function createPushDirectSubmission(
       // row is a legitimate candidate. reactivatePreviousSubmission returns untouched when
       // something is already active, so this is a no-op on the normal path, and it throws on
       // failure, which correctly asks for another delivery.
+      //
+      // A submission that a repository seed made is different: no push of the student's created it, so this one is them
+      // going back to it. (Both webhooks drop the pushes of Pawtograder's own account and the merge of a seed's pull
+      // request before they get here.) Nothing has to be activated, but the choice must be recorded: a later seed that
+      // is still being ingested would otherwise replace this submission. A push that comes too late chooses nothing.
+      //
+      // Every other push with an id is recorded too, but not as a choice. Staff can have activated this submission by
+      // hand before the branch got here, and then choose another one. Without a record of this push, its redelivery
+      // would undo that choice. With an `unstamped:` id, the next push back would also have the id of an earlier recorded
+      // one and be taken for a redelivery of it. And a seed that is checking the branch head at this moment must learn
+      // that the branch has moved.
+      //
+      // recordOnly, because staff may have chosen another submission since the lookup, and it must stay.
+      const needsRecord = existing.seed_job_id !== null || Boolean(push.eventId);
+      if (needsRecord && !blockedByDeadlineOrFinalization) {
+        await promoteSubmissionForCurrentHead(
+          adminSupabase,
+          studentRepo,
+          existing,
+          push,
+          Boolean(actorIsStaffOwner),
+          scope,
+          { recordOnly: true }
+        );
+      }
       await reactivatePreviousSubmission(adminSupabase, studentRepo, scope);
       return;
     }
@@ -625,87 +672,121 @@ export async function createPushDirectSubmission(
   // commit active. Re-reading here narrows the window from "everything above" to the insert
   // itself.
   //
-  // Honest about the remainder: this does not serialize the two handlers, so a branch advance in
-  // the final milliseconds can still interleave. Closing that completely needs a lock the
-  // insert participates in (an RPC taking an advisory lock per repository), which is not worth
-  // adding speculatively — a wrong active submission is recoverable by pushing again, and the
-  // next push's delivery repairs it.
-  try {
-    const headBeforeInsert = await push.getHeadSha();
-    if (headBeforeInsert && headBeforeInsert !== sha) {
-      scope.setTag("push_direct_submission_skipped", "superseded_before_insert");
-      console.log(
-        `Skipping push-direct submission for ${repoName}@${sha}: the head advanced to ${headBeforeInsert} while ` +
-          `this delivery was being prepared`
-      );
-      return;
-    }
-  } catch (headErr) {
-    // Same reasoning as the caller's check: an unverifiable head must not be assumed current,
-    // because guessing wrong silently changes which commit is graded. GitHub redelivers.
-    scope.setTag("student_repo_head_recheck_failed", "true");
-    Sentry.captureException(headErr, scope);
-    throw new Error(
-      `Could not re-confirm that ${sha} is the current head of ${repoName} before recording it ` +
-        `(${headErr instanceof Error ? headErr.message : String(headErr)}); rejecting this delivery so GitHub ` +
-        `retries it`
-    );
-  }
-
+  // A branch advance after that read is caught if its push is recorded before the insert. The promotion version is read
+  // before the head, and create_push_direct_submission_row answers -1, writing nothing, if the version has changed by
+  // the time it holds the submitter's lock. Then both are read again, as promoteSubmissionForCurrentHead does. An
+  // advance whose own delivery has recorded nothing yet is not caught here: that delivery comes later, and repairs it.
+  //
+  // The version also tells Postgres which `unstamped:` ids are of pushes that the branch has left since.
+  let submissionId: number | null = null;
   // The submission the insert below will demote. If this push is then rejected, that is the one to
   // put back, and it is recorded with the rejection so a retry restores the same one.
-  const displacedSubmissionId = await findActiveSubmissionId(adminSupabase, studentRepo);
-
-  // Create the submission row through create_push_direct_submission_row, which inserts the column
-  // set the autograder insert uses (the BEFORE-INSERT trigger sets ordinal/is_active, the
-  // AFTER-INSERT hook the grading review) under the promote lock, the ordinal counter and the
-  // due-date-exception lock, the same order finalize_submission_early takes them. It returns null,
-  // inserting nothing, if the submitter finalized early after the check above.
-  // `ingestion_pending` stays true until the files and the verdict are written.
-  const { data: insertedSubmissionId, error: insertError } = await adminSupabase.rpc(
-    "create_push_direct_submission_row",
-    {
-      p_assignment_id: studentRepo.assignment_id,
-      p_class_id: studentRepo.class_id,
-      p_repository: repoName,
-      p_repository_id: studentRepo.id,
-      p_sha: sha,
-      p_profile_id: studentRepo.profile_id ?? undefined,
-      p_assignment_group_id: studentRepo.assignment_group_id ?? undefined,
-      p_is_not_graded: isNotGraded,
-      p_bypass_early_finalization: Boolean(actorIsStaffOwner)
+  let displacedSubmissionId: number | null = null;
+  for (let attempt = 1; submissionId === null; attempt++) {
+    if (attempt > MAX_CREATE_ATTEMPTS) {
+      // Nothing was written, so the host can deliver the push again.
+      const exhausted = new Error(
+        `Could not create push-direct submission for ${repoName}@${sha}: promotion version kept advancing`
+      );
+      scope.setTag("push_direct_submission_insert_retries_exhausted", "true");
+      Sentry.captureException(exhausted, scope);
+      throw exhausted;
     }
-  );
-  if (insertError) {
-    // 23505 = unique_violation: concurrent re-delivery won the race. Treat as
-    // a no-op so we don't force GitHub to retry the whole delivery.
-    if (insertError.code === "23505") {
+    const versionBeforeInsert = await findPromotionVersion(adminSupabase, studentRepo, scope);
+    try {
+      const headBeforeInsert = await push.getHeadSha();
+      if (headBeforeInsert && headBeforeInsert !== sha) {
+        scope.setTag("push_direct_submission_skipped", "superseded_before_insert");
+        console.log(
+          `Skipping push-direct submission for ${repoName}@${sha}: the head advanced to ${headBeforeInsert} while ` +
+            `this delivery was being prepared`
+        );
+        return;
+      }
+    } catch (headErr) {
+      // Same reasoning as the caller's check: an unverifiable head must not be assumed current,
+      // because guessing wrong silently changes which commit is graded. GitHub redelivers.
+      scope.setTag("student_repo_head_recheck_failed", "true");
+      Sentry.captureException(headErr, scope);
+      throw new Error(
+        `Could not re-confirm that ${sha} is the current head of ${repoName} before recording it ` +
+          `(${headErr instanceof Error ? headErr.message : String(headErr)}); rejecting this delivery so GitHub ` +
+          `retries it`
+      );
+    }
+
+    displacedSubmissionId = await findActiveSubmissionId(adminSupabase, studentRepo);
+
+    // Create the submission row through create_push_direct_submission_row, which inserts the column
+    // set the autograder insert uses (the BEFORE-INSERT trigger sets ordinal/is_active, the
+    // AFTER-INSERT hook the grading review) under the promote lock, the ordinal counter and the
+    // due-date-exception lock, the same order finalize_submission_early takes them. Instead of an id it
+    // returns null, inserting nothing, if the submitter finalized early after the check above, 0 if another
+    // delivery has inserted this commit's submission since the lookup, and -1 if the version has changed.
+    // `ingestion_pending` stays true until the files and the verdict are written.
+    const { data: insertedSubmissionId, error: insertError } = await adminSupabase.rpc(
+      "create_push_direct_submission_row",
+      {
+        p_assignment_id: studentRepo.assignment_id,
+        p_class_id: studentRepo.class_id,
+        p_repository: repoName,
+        p_repository_id: studentRepo.id,
+        p_sha: sha,
+        p_profile_id: studentRepo.profile_id ?? undefined,
+        p_assignment_group_id: studentRepo.assignment_group_id ?? undefined,
+        p_is_not_graded: isNotGraded,
+        p_bypass_early_finalization: Boolean(actorIsStaffOwner),
+        // Recorded with the row: this push delivered again must not undo a later choice by hand.
+        p_push_event_id: push.eventId ?? undefined,
+        p_expected_promotion_version: versionBeforeInsert
+      }
+    );
+    if (insertError) {
+      // 23505 = unique_violation: concurrent re-delivery won the race. create_push_direct_submission_row
+      // answers 0 for that (below). Should the error still come, treat it as a no-op, so we don't force
+      // GitHub to retry the whole delivery.
+      if (insertError.code === "23505") {
+        scope.setTag("push_direct_submission_insert_race", "true");
+        return;
+      }
+      // 23514 = check_violation: the submissions insert trigger rejects an
+      // individual submission when the student has since joined a group for this
+      // assignment. Skip gracefully (the group repo's push handles submissions)
+      // rather than throw + force endless webhook retries.
+      if (insertError.code === "23514") {
+        scope.setTag("push_direct_submission_skipped", "group_transition");
+        console.log(`Push-direct submission for ${repoName}@${sha} rejected by group-transition check; skipping`);
+        return;
+      }
+      Sentry.captureException(insertError, scope);
+      throw insertError;
+    }
+    if (insertedSubmissionId === -1) {
+      scope.setTag("push_direct_submission_insert_superseded", String(attempt));
+      console.log(
+        `push_direct_submission_insert_superseded: ${repoName}@${sha}, attempt ${attempt} of ${MAX_CREATE_ATTEMPTS}: ` +
+          `the promotion version is no longer ${versionBeforeInsert}`
+      );
+      continue;
+    }
+    if (insertedSubmissionId === 0) {
+      // The other delivery ingests the files. Postgres has removed the ids that this head check showed to be obsolete,
+      // and recorded this push if its id is stamped, or if another push to this commit is still recorded.
       scope.setTag("push_direct_submission_insert_race", "true");
       return;
     }
-    // 23514 = check_violation: the submissions insert trigger rejects an
-    // individual submission when the student has since joined a group for this
-    // assignment. Skip gracefully (the group repo's push handles submissions)
-    // rather than throw + force endless webhook retries.
-    if (insertError.code === "23514") {
-      scope.setTag("push_direct_submission_skipped", "group_transition");
-      console.log(`Push-direct submission for ${repoName}@${sha} rejected by group-transition check; skipping`);
+    if (insertedSubmissionId == null) {
+      scope.setTag("push_direct_submission_rejected", "finalized_early");
+      scope.setTag("push_direct_late_token_outcome", "finalized_early");
+      console.log(
+        `Push-direct submission for ${repoName}@${sha} is blocked by an early finalization that landed during this ` +
+          `delivery; recording a rejection`
+      );
+      await recordFinalizedEarlyRejection({ adminSupabase, studentRepo, repoName, sha, isNotGraded, scope });
       return;
     }
-    Sentry.captureException(insertError, scope);
-    throw insertError;
+    submissionId = insertedSubmissionId;
   }
-  if (insertedSubmissionId == null) {
-    scope.setTag("push_direct_submission_rejected", "finalized_early");
-    scope.setTag("push_direct_late_token_outcome", "finalized_early");
-    console.log(
-      `Push-direct submission for ${repoName}@${sha} is blocked by an early finalization that landed during this ` +
-        `delivery; recording a rejection`
-    );
-    await recordFinalizedEarlyRejection({ adminSupabase, studentRepo, repoName, sha, isNotGraded, scope });
-    return;
-  }
-  const submissionId = insertedSubmissionId;
   scope.setTag("submission_id", submissionId.toString());
   console.log(`Created push-direct submission ${submissionId} for ${repoName}@${sha}`);
 
@@ -713,23 +794,8 @@ export async function createPushDirectSubmission(
   // repo, so bypass the clone and write a single canned file (parallels the
   // PrSubmissionFiles / autograder-create-submission E2E mocks) so this push
   // path is end-to-end testable without GitHub.
-  const e2eMock = Deno.env.get("E2E_MOCK_GITHUB") === "true" && repoName.startsWith(END_TO_END_REPO_PREFIX);
-  if (e2eMock) {
-    const mockContents = `// push-direct submission mock for ${repoName}@${sha}\n`;
-    const { error: mockErr } = await adminSupabase.from("submission_files").insert({
-      submission_id: submissionId,
-      name: "Main.java",
-      profile_id: studentRepo.profile_id,
-      assignment_group_id: studentRepo.assignment_group_id,
-      contents: mockContents,
-      class_id: studentRepo.class_id,
-      is_binary: false,
-      file_size: mockContents.length
-    });
-    if (mockErr) {
-      Sentry.captureException(mockErr, scope);
-      throw mockErr;
-    }
+  if (isE2eMockRepo(repoName)) {
+    await writeE2eMockFile(adminSupabase, studentRepo, submissionId, repoName, sha, scope);
     const { error: mockDoneErr } = await adminSupabase
       .from("submissions")
       .update({ ingestion_pending: false })
@@ -1067,6 +1133,34 @@ export async function createPushDirectSubmission(
     // Transient (clone/storage/db): rethrow so GitHub redelivers. Cleanup above
     // means the retry starts fresh rather than short-circuiting on a stub row.
     throw ingestErr;
+  }
+}
+
+const isE2eMockRepo = (repoName: string) =>
+  Deno.env.get("E2E_MOCK_GITHUB") === "true" && repoName.startsWith(END_TO_END_REPO_PREFIX);
+
+async function writeE2eMockFile(
+  adminSupabase: SupabaseClient<Database>,
+  studentRepo: RepositoryRow,
+  submissionId: number,
+  repoName: string,
+  sha: string,
+  scope: Sentry.Scope
+): Promise<void> {
+  const contents = `// push-direct submission mock for ${repoName}@${sha}\n`;
+  const { error } = await adminSupabase.from("submission_files").insert({
+    submission_id: submissionId,
+    name: "Main.java",
+    profile_id: studentRepo.profile_id,
+    assignment_group_id: studentRepo.assignment_group_id,
+    contents,
+    class_id: studentRepo.class_id,
+    is_binary: false,
+    file_size: contents.length
+  });
+  if (error) {
+    Sentry.captureException(error, scope);
+    throw error;
   }
 }
 
@@ -1432,13 +1526,25 @@ async function applyAutomaticLateTokens(params: {
   return "not_applied";
 }
 
+/**
+ * Makes `existing` the active submission, if its commit is still the branch head.
+ *
+ * With `recordOnly`, the caller found it active already, so the push is normally only recorded. What replaced it since
+ * then is for promote_push_direct_submission to tell, under its lock: it leaves a submission that was chosen by hand, and
+ * activates `existing` again if a seed or an earlier push that came late replaced it. Every attempt therefore passes the
+ * same `recordOnly`, whatever is active by then.
+ *
+ * Without it, the function can still decide only to record the push: if another delivery of it found `existing` active
+ * (lookup_push_direct_submission_for_event), or if somebody chose the active submission by hand after the push was made.
+ */
 async function promoteSubmissionForCurrentHead(
   adminSupabase: SupabaseClient<Database>,
   studentRepo: Database["public"]["Tables"]["repositories"]["Row"],
   existing: { id: number; is_not_graded: boolean | null; is_staged?: boolean | null },
   push: PushDirectPush,
   bypassEarlyFinalization: boolean,
-  scope: Sentry.Scope
+  scope: Sentry.Scope,
+  { recordOnly = false, attempt = 1 }: { recordOnly?: boolean; attempt?: number } = {}
 ): Promise<void> {
   const { repoName, sha } = push;
   if (existing.is_not_graded) {
@@ -1465,6 +1571,10 @@ async function promoteSubmissionForCurrentHead(
   // head over the one that was. The RPC demotes, activates and bumps the version in one transaction;
   // see promote_push_direct_submission (20261124120000) for how it settles a push that lands during
   // the call.
+  //
+  // Tried twice. A repository seed can activate its own submission meanwhile, which also counts as a
+  // promotion, although the branch head is still this commit. The second attempt reads the head
+  // again, so it stops if the branch has moved.
   const fence = await findNewestSubmissionId(adminSupabase, studentRepo);
   const { data: promotionVersion, error: versionErr } = await adminSupabase.rpc("push_direct_promotion_version", {
     p_submission_id: existing.id
@@ -1497,7 +1607,12 @@ async function promoteSubmissionForCurrentHead(
     p_newer_than_submission_id: fence ?? 0,
     p_expected_promotion_version: promotionVersion ?? 0,
     // Staff pushing to their own repository are not held to a student's finalization.
-    p_bypass_early_finalization: bypassEarlyFinalization
+    p_bypass_early_finalization: bypassEarlyFinalization,
+    // When the student pushed, not when this delivery came: a seed ordered in between is the newer decision, and
+    // another delivery of a push is not another choice.
+    p_pushed_at: push.pushedAt && !Number.isNaN(push.pushedAt.getTime()) ? push.pushedAt.toISOString() : undefined,
+    p_push_event_id: push.eventId ?? undefined,
+    p_record_only: recordOnly
   });
   if (promoteErr) {
     // Including a 23505 from a push accepted during the call: the retry finds that newer row and
@@ -1506,13 +1621,32 @@ async function promoteSubmissionForCurrentHead(
     Sentry.captureException(promoteErr, scope);
     throw promoteErr;
   }
+  if (outcome === "superseded" && attempt === 1) {
+    scope.setTag("force_push_promote_retried", "true");
+    return await promoteSubmissionForCurrentHead(
+      adminSupabase,
+      studentRepo,
+      existing,
+      push,
+      bypassEarlyFinalization,
+      scope,
+      { recordOnly, attempt: attempt + 1 }
+    );
+  }
   if (outcome !== "promoted") {
     scope.setTag("force_push_promote_skipped", String(outcome));
     console.log(`Not re-activating submission ${existing.id} for ${repoName}@${sha}: ${outcome}`);
     return;
   }
+  if (recordOnly) {
+    scope.setTag("push_to_active_submission_recorded", String(existing.id));
+    console.log(`Recorded the push of ${repoName}@${sha} to submission ${existing.id}, which was active when it came`);
+    return;
+  }
   scope.setTag("force_push_promoted_submission", String(existing.id));
-  console.log(`Re-activated submission ${existing.id}: ${repoName} was force-pushed back to ${sha}`);
+  console.log(
+    `Recorded the force push of ${repoName} back to ${sha}: submission ${existing.id} is active, unless one chosen by hand stays`
+  );
 }
 
 /** Restricts a submissions query to this repository's submitter, as the one-active indexes do. */
@@ -1525,6 +1659,34 @@ function forSubmitter<Q extends { eq: (...args: any[]) => Q; is: (...args: any[]
   return studentRepo.assignment_group_id
     ? query.eq("assignment_group_id", studentRepo.assignment_group_id)
     : query.eq("profile_id", studentRepo.profile_id!).is("assignment_group_id", null);
+}
+
+/** The submitter's key in push_direct_promotion_versions. */
+const submitterKey = (repo: RepositoryRow) =>
+  repo.assignment_group_id ? `g${repo.assignment_group_id}` : `p${repo.profile_id}`;
+
+/**
+ * The submitter's promotion version, 0 if nothing is recorded yet. For a push whose submission does not exist yet:
+ * push_direct_promotion_version needs one.
+ */
+async function findPromotionVersion(
+  adminSupabase: SupabaseClient<Database>,
+  studentRepo: RepositoryRow,
+  scope: Sentry.Scope
+): Promise<number> {
+  const { data, error } = await adminSupabase
+    .from("push_direct_promotion_versions")
+    .select("version")
+    .eq("assignment_id", studentRepo.assignment_id)
+    .eq("submitter", submitterKey(studentRepo))
+    .maybeSingle();
+  if (error) {
+    // Nothing is inserted yet, so the host can deliver the push again.
+    scope.setTag("push_direct_promotion_version_failed", "true");
+    Sentry.captureException(error, scope);
+    throw error;
+  }
+  return data?.version ?? 0;
 }
 
 /** The submitter's active submission for this assignment, if any. */
@@ -2110,4 +2272,455 @@ async function cleanupPushDirectSubmission(
     Sentry.captureException(cleanupErr, scope);
     return false;
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Repository seeds
+// ---------------------------------------------------------------------------------------------
+
+/** What `createStaffSeededPushDirectSubmission` did. `failed` is recorded on the job, where staff can start another. */
+export interface StaffSeededSubmissionResult {
+  status: "completed" | "failed";
+  /** False, for a completed one, when newer student work stays the active submission. */
+  activated: boolean;
+  submissionId?: number;
+  reason?: string;
+}
+
+/** Another request is creating the submission of this commit. Nothing was changed, and nothing is recorded. */
+export class SeedSubmissionBusyError extends Error {
+  constructor(submissionId: number | null, repoName: string, sha: string) {
+    super(`Submission ${submissionId ?? ""} of ${repoName}@${sha} is still being created by another request`);
+    this.name = "SeedSubmissionBusyError";
+  }
+}
+
+export interface StaffSeededSubmissionDeps {
+  /**
+   * The current head of the repository's default branch. Undefined when it can't be known (E2E repositories): the seed
+   * then replaces no submission of the student's.
+   */
+  getHeadSha?: (provider: GitProviderName, repository: string, scope: Sentry.Scope) => Promise<string | undefined>;
+  ingest?: typeof ingestSubmissionFilesFromRepo;
+}
+
+type ActivationAnswer = { ok: boolean; activated: boolean; reason: string; submission_id: number };
+
+/**
+ * The submission of a finished seed's commit, on an assignment without an autograder, which an instructor asked for
+ * (docs/adr/group-split-grading-continuity.md section 3). No student pushed it, so no deadline, late token or early
+ * finalization applies, and it says so in `staff_triggered`.
+ *
+ * It starts inactive and `ingestion_pending`. `activate_seed_push_direct_submission` ends both once its files are in,
+ * and leaves it inactive when a student has submitted or chosen other work since the seed was ordered. A commit that
+ * already has a push-direct submission keeps that one.
+ *
+ * `seed_claim_push_direct_ingestion` gives this request the job before it touches any submission. Every later write names
+ * that claim, so once an instructor retries, or the sweep gives the dispatch up, this request can change nothing.
+ *
+ * A failure that a new attempt can't mend, or that staff should see, is recorded on the job. Any other error is
+ * thrown with the job left as it is: the caller doesn't know how this ended and records that.
+ */
+export async function createStaffSeededPushDirectSubmission(
+  adminSupabase: SupabaseClient<Database>,
+  seedJobId: number,
+  generation: number,
+  scope: Sentry.Scope,
+  deps: StaffSeededSubmissionDeps = {}
+): Promise<StaffSeededSubmissionResult> {
+  scope.setTag("seed_job_id", String(seedJobId));
+  scope.setTag("seed_dispatch_generation", String(generation));
+  const failed = async (reason: string, submissionId?: number): Promise<StaffSeededSubmissionResult> => {
+    // Checks the generation, so this can't fail a newer attempt.
+    // function-grants: service-role
+    const { error } = await adminSupabase.rpc("seed_mark_grading_dispatch_outcome", {
+      p_seed_job_id: seedJobId,
+      p_generation: generation,
+      p_status: "failed",
+      p_error: reason
+    });
+    if (error) throw error;
+    scope.setTag("seed_submission_failed", "true");
+    return { status: "failed", activated: false, submissionId, reason };
+  };
+
+  const { data: job, error: jobError } = await adminSupabase
+    .from("repository_seed_jobs")
+    .select("*")
+    .eq("id", seedJobId)
+    .maybeSingle();
+  if (jobError) throw jobError;
+  if (!job) return { status: "failed", activated: false, reason: "job_not_found" };
+  if (job.dispatch_generation !== generation) return { status: "failed", activated: false, reason: "stale_generation" };
+  if (job.submission_dispatch_status === "completed") {
+    return {
+      status: "completed",
+      activated: job.submission_dispatch_error === null,
+      submissionId: job.resulting_submission_id ?? undefined,
+      reason: job.submission_dispatch_error ?? undefined
+    };
+  }
+  if (!["reserved", "dispatched", "dispatch_uncertain", "ingesting"].includes(job.submission_dispatch_status)) {
+    return { status: "failed", activated: false, reason: "not_dispatched" };
+  }
+  const sha = job.result_sha;
+  if (!["completed", "skipped_unchanged"].includes(job.status) || !sha || job.target_repository_id === null) {
+    return await failed("The repository seed has not finished");
+  }
+
+  const [{ data: repo, error: repoError }, { data: assignment, error: assignmentError }] = await Promise.all([
+    adminSupabase.from("repositories").select("*").eq("id", job.target_repository_id).maybeSingle(),
+    adminSupabase.from("assignments").select("has_autograder").eq("id", job.assignment_id).maybeSingle()
+  ]);
+  if (repoError) throw repoError;
+  if (assignmentError) throw assignmentError;
+  if (!repo || !assignment) return await failed("The target repository or its assignment no longer exists");
+  if (assignment.has_autograder !== false) {
+    return await failed("The assignment has an autograder now, so its submissions come from the grading workflow");
+  }
+  const repoName = repo.repository;
+  const provider = repo.git_provider as GitProviderName;
+
+  const claim: SeedClaim = { seedJobId, generation, token: crypto.randomUUID() };
+  // function-grants: service-role
+  const { data: claimData, error: claimError } = await adminSupabase.rpc("seed_claim_push_direct_ingestion", {
+    p_seed_job_id: seedJobId,
+    p_generation: generation,
+    p_claim_token: claim.token
+  });
+  if (claimError) throw claimError;
+  const claimed = claimData as unknown as { ok: boolean; reason?: string };
+  if (!claimed.ok) {
+    if (claimed.reason === "claimed_by_another_request") throw new SeedSubmissionBusyError(null, repoName, sha);
+    // Postgres has recorded a changed membership itself. The other reasons mean that this attempt is over.
+    return { status: "failed", activated: false, reason: claimed.reason };
+  }
+
+  const reusable = await findReusableSubmission(adminSupabase, repo, sha, claim, scope);
+  if ("takenOver" in reusable) return { status: "failed", activated: false, reason: reusable.takenOver };
+  if ("rejected" in reusable) return await failed(reusable.rejected, reusable.id);
+
+  let submissionId = reusable.id;
+  const isNew = submissionId === null;
+  if (submissionId === null) {
+    // function-grants: service-role
+    const { data: inserted, error: insertError } = await adminSupabase.rpc("create_push_direct_submission_row", {
+      p_assignment_id: repo.assignment_id,
+      p_class_id: repo.class_id,
+      p_repository: repoName,
+      p_repository_id: repo.id,
+      p_sha: sha,
+      p_profile_id: repo.profile_id ?? undefined,
+      p_assignment_group_id: repo.assignment_group_id ?? undefined,
+      p_is_not_graded: false,
+      p_bypass_early_finalization: true,
+      p_staff_triggered: true,
+      p_seed_job_id: seedJobId,
+      p_seed_generation: generation,
+      p_seed_claim_token: claim.token
+    });
+    // The two answers of the claim's check, which Postgres repeats under the job's lock.
+    if (insertError?.details === "seed_claim_lost") {
+      return { status: "failed", activated: false, reason: "stale_generation" };
+    }
+    if (insertError?.details === "recipients_changed") return await failed("target_membership_changed");
+    if (insertError?.code === "23505") throw new SeedSubmissionBusyError(null, repoName, sha);
+    if (insertError?.code === "23514") return await failed("The student has joined a group for this assignment");
+    if (insertError) throw insertError;
+    if (inserted == null) throw new Error(`No submission was created for ${repoName}@${sha}`);
+    submissionId = inserted;
+
+    try {
+      if (isE2eMockRepo(repoName)) {
+        await writeE2eMockFile(adminSupabase, repo, submissionId, repoName, sha, scope);
+      } else {
+        await (deps.ingest ?? ingestSubmissionFilesFromRepo)({
+          adminSupabase,
+          submissionId,
+          classId: repo.class_id,
+          profileId: repo.profile_id,
+          groupId: repo.assignment_group_id,
+          repo: repoName,
+          sha,
+          gitProvider: provider,
+          scope
+        });
+      }
+    } catch (e) {
+      Sentry.captureException(e, scope);
+      // It never was active, so nothing has to be put back.
+      const reason = terminalIngestionFailure(e);
+      const cleaned = await cleanupSeedSubmission(adminSupabase, claim, submissionId, reason, scope);
+      if (reason === null) throw e;
+      if (cleaned === null) return await failed(reason);
+      return { status: "failed", activated: false, reason: cleaned.recorded ? reason : "stale_generation" };
+    }
+  }
+  scope.setTag("submission_id", String(submissionId));
+
+  // The version before the head. A student's force-push back to an older submission that is promoted after this read
+  // changes the version, and one promoted before it shows as the branch head. So does a push back to a submission that is
+  // active already. Only what the student did counts: a version that another seed's activation raised must not stop this
+  // one.
+  // function-grants: service-role
+  const { data: version, error: versionError } = await adminSupabase.rpc("push_direct_student_promotion_version", {
+    p_submission_id: submissionId
+  });
+  if (versionError) throw versionError;
+  const head = await (deps.getHeadSha ?? defaultBranchHead)(provider, repoName, scope);
+  let expectedVersion = version ?? 0;
+  if (head !== sha) {
+    scope.setTag("seed_submission_head_moved", head ? "true" : "unknown");
+    // A push after the seed that became a submission is newer than the job, which Postgres sees itself. One that went
+    // back to an older submission only shows here. A push that became nothing, such as a late one, stops nothing. When
+    // the head is unknown, any active submission of the student's may be the one they went back to.
+    // Another seed's submission counts only if the student went back to it after this seed was ordered.
+    const active = await activeSubmission(adminSupabase, repo);
+    if (
+      active &&
+      (!head || active.sha === head) &&
+      (active.seed_job_id === null ||
+        (await studentChoseSince(adminSupabase, repo, job.seed_ordered_at ?? job.created_at)))
+    ) {
+      expectedVersion = -1;
+    }
+  }
+
+  // function-grants: service-role
+  const { data, error: activateError } = await adminSupabase.rpc("activate_seed_push_direct_submission", {
+    p_seed_job_id: seedJobId,
+    p_generation: generation,
+    p_submission_id: submissionId,
+    // Below every version, so that the student's submission stays active.
+    p_expected_promotion_version: expectedVersion,
+    p_claim_token: claim.token
+  });
+  if (activateError) throw activateError;
+  const answer = data as unknown as ActivationAnswer;
+  if (answer.ok) {
+    return { status: "completed", activated: answer.activated, submissionId, reason: answer.reason };
+  }
+  if (answer.reason === "ingestion_pending") throw new SeedSubmissionBusyError(submissionId, repoName, sha);
+  const takenOver = ["job_not_found", "stale_generation", "not_dispatched", "claim_lost"].includes(answer.reason);
+  const reason =
+    {
+      recipients_changed: "target_membership_changed",
+      rejected_or_empty: "The repository has no files to submit"
+    }[answer.reason] ?? answer.reason;
+  if (isNew) {
+    // Postgres deletes it only if no newer attempt has the job, whose row this could be by now.
+    const cleaned = await cleanupSeedSubmission(adminSupabase, claim, submissionId, takenOver ? null : reason, scope);
+    if (takenOver || cleaned?.recorded) return { status: "failed", activated: false, reason };
+    // Postgres recorded a changed membership when it refused the activation.
+    if (cleaned && answer.reason === "recipients_changed") return { status: "failed", activated: false, reason };
+  } else if (takenOver) {
+    return { status: "failed", activated: false, submissionId, reason };
+  }
+  return await failed(reason, isNew ? undefined : submissionId);
+}
+
+/** This request's hold on a seed job. */
+interface SeedClaim {
+  seedJobId: number;
+  generation: number;
+  token: string;
+}
+
+/**
+ * Deletes an unfinished submission of a seed, and records `error` on the job, in one transaction that checks the claim
+ * first. Null when that failed: the row then stays pending, and the next request that claims the job deletes it.
+ */
+async function cleanupSeedSubmission(
+  adminSupabase: SupabaseClient<Database>,
+  claim: SeedClaim,
+  submissionId: number,
+  error: string | null,
+  scope: Sentry.Scope
+): Promise<{ deleted: boolean; recorded: boolean; reason: string } | null> {
+  try {
+    // function-grants: service-role
+    const { data, error: cleanupError } = await adminSupabase.rpc("cleanup_failed_seed_push_direct_submission", {
+      p_seed_job_id: claim.seedJobId,
+      p_generation: claim.generation,
+      p_claim_token: claim.token,
+      p_submission_id: submissionId,
+      p_error: error ?? undefined
+    });
+    if (cleanupError) throw cleanupError;
+    const result = data as unknown as { deleted: boolean; recorded: boolean; reason: string };
+    scope.setTag("seed_submission_cleanup", result.reason);
+    return result;
+  } catch (e) {
+    Sentry.captureException(e, scope);
+    return null;
+  }
+}
+
+/** `rejected` fails the job. `takenOver`: another attempt has it, so nothing is recorded. */
+type ReusableSubmission = { id: number | null } | { rejected: string; id: number } | { takenOver: string };
+
+/**
+ * The push-direct submission the commit already has, if it can be graded: a student can have pushed the commit
+ * before, as in a seed that changed nothing. An unfinished one that was abandoned, and a rejection that doesn't apply to
+ * staff, are deleted, so that the caller creates it again.
+ */
+async function findReusableSubmission(
+  adminSupabase: SupabaseClient<Database>,
+  repo: RepositoryRow,
+  sha: string,
+  claim: SeedClaim,
+  scope: Sentry.Scope
+): Promise<ReusableSubmission> {
+  const { data: existing, error } = await adminSupabase
+    .from("submissions")
+    .select("id, is_not_graded, is_staged, ingestion_pending, created_at, seed_job_id")
+    .eq("repository_id", repo.id)
+    .eq("sha", sha)
+    .eq("run_number", 0)
+    .eq("run_attempt", 0)
+    .limit(1)
+    .maybeSingle();
+  if (error) throw error;
+  if (!existing) return { id: null };
+  if (existing.ingestion_pending && existing.seed_job_id !== null) {
+    // Left by an earlier request of this job, or by one of another job, whose claim Postgres checks.
+    const cleaned = await cleanupSeedSubmission(
+      adminSupabase,
+      { ...claim, seedJobId: existing.seed_job_id },
+      existing.id,
+      null,
+      scope
+    );
+    if (cleaned === null) throw new Error(`Could not remove the unfinished submission ${existing.id}`);
+    if (!cleaned.deleted && cleaned.reason !== "submission_not_found") {
+      throw new SeedSubmissionBusyError(existing.id, repo.repository, sha);
+    }
+    return { id: null };
+  }
+  if (existing.ingestion_pending) {
+    if (Date.now() - new Date(existing.created_at).getTime() <= INGESTION_STALE_MS) {
+      throw new SeedSubmissionBusyError(existing.id, repo.repository, sha);
+    }
+  } else {
+    if (existing.is_not_graded || existing.is_staged) {
+      return { rejected: "The commit was already submitted as #NOT-GRADED or as a preview", id: existing.id };
+    }
+    const rejection = await getRejectionErrorType(adminSupabase, existing.id);
+    if (rejection === null) return { id: existing.id };
+    if (rejection === "file_too_large" || rejection === "submission_too_large") {
+      return { rejected: "The commit was already rejected because it is too large", id: existing.id };
+    }
+  }
+  return await retireStaleSubmission(adminSupabase, repo, sha, claim, existing.id, scope);
+}
+
+/**
+ * Deletes an ordinary push's submission that the seed's can't reuse. Postgres checks the claim, the recipients and the
+ * submission in the transaction that deletes it, so a request that lost the job in the meantime deletes nothing. Its
+ * Storage objects are removed only after that.
+ */
+async function retireStaleSubmission(
+  adminSupabase: SupabaseClient<Database>,
+  repo: RepositoryRow,
+  sha: string,
+  claim: SeedClaim,
+  submissionId: number,
+  scope: Sentry.Scope
+): Promise<ReusableSubmission> {
+  // function-grants: service-role
+  const { data, error } = await adminSupabase.rpc("seed_retire_stale_push_direct_submission", {
+    p_seed_job_id: claim.seedJobId,
+    p_generation: claim.generation,
+    p_claim_token: claim.token,
+    p_submission_id: submissionId
+  });
+  if (error) throw error;
+  const result = data as unknown as { ok: boolean; reason: string; storage_keys?: string[] };
+  scope.setTag("seed_submission_retirement", result.reason);
+  if (result.ok) {
+    scope.setTag("seed_submission_replaced", String(submissionId));
+    if (result.storage_keys?.length) {
+      // pending-storage-deletions-drain has them too, and removes what is left.
+      const { error: storageError } = await adminSupabase.storage.from("submission-files").remove(result.storage_keys);
+      if (storageError) Sentry.captureException(storageError, scope);
+    }
+    return { id: null };
+  }
+  switch (result.reason) {
+    case "submission_not_found":
+      return { id: null };
+    case "ingestion_in_progress":
+      throw new SeedSubmissionBusyError(submissionId, repo.repository, sha);
+    case "job_not_found":
+    case "stale_generation":
+    case "not_dispatched":
+    case "claim_lost":
+      return { takenOver: result.reason };
+    case "recipients_changed":
+      return { rejected: "target_membership_changed", id: submissionId };
+    case "submission_active":
+      return {
+        rejected:
+          "The commit already has an active submission that was never finished or was rejected. Choose another " +
+          "submission, then retry",
+        id: submissionId
+      };
+    default:
+      return { rejected: `The commit's earlier submission can't be replaced (${result.reason})`, id: submissionId };
+  }
+}
+
+/** What to tell staff about a commit that can never be ingested, or null for an error that may pass. */
+function terminalIngestionFailure(e: unknown): string | null {
+  if (e instanceof SubmissionTooLargeError || e instanceof SubmissionFileTooLargeError) return e.message;
+  const { status, message } = (e ?? {}) as { status?: unknown; message?: unknown };
+  if (status === 404) return "The seeded commit could not be found in the repository";
+  // From unzipper, for something that isn't a zip archive.
+  if (/FILE_ENDED|invalid signature/i.test(String(message))) return "The repository's archive could not be read";
+  return null;
+}
+
+async function activeSubmission(
+  adminSupabase: SupabaseClient<Database>,
+  repo: RepositoryRow
+): Promise<{ sha: string | null; seed_job_id: number | null } | null> {
+  const { data, error } = await forSubmitter(
+    adminSupabase
+      .from("submissions")
+      .select("sha, seed_job_id")
+      .eq("assignment_id", repo.assignment_id)
+      .eq("is_active", true),
+    repo
+  )
+    .limit(1)
+    .maybeSingle();
+  if (error) throw error;
+  return data;
+}
+
+/** Whether the submitter chose their active submission, by a force push or by hand, after `since`. */
+async function studentChoseSince(
+  adminSupabase: SupabaseClient<Database>,
+  repo: RepositoryRow,
+  since: string
+): Promise<boolean> {
+  const { data, error } = await adminSupabase
+    .from("push_direct_promotion_versions")
+    .select("student_promoted_at")
+    .eq("assignment_id", repo.assignment_id)
+    .eq("submitter", submitterKey(repo))
+    .maybeSingle();
+  if (error) throw error;
+  return data?.student_promoted_at != null && new Date(data.student_promoted_at) > new Date(since);
+}
+
+async function defaultBranchHead(
+  provider: GitProviderName,
+  repository: string,
+  scope: Sentry.Scope
+): Promise<string | undefined> {
+  if (provider === "github") return await getGitHubHeadSha(repository, scope);
+  const config = forgejoConfig();
+  if (!config) throw new Error("Forgejo isn't configured on this deployment");
+  return (await getForgejoHeadSha(config, repository)) ?? undefined;
 }

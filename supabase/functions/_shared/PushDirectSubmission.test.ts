@@ -103,6 +103,7 @@ Deno.test(
         sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         headCommitMessage: "Attempt solo push on groups-only assignment",
         pushedAt: new Date("2026-12-24T12:00:00Z"),
+        eventId: null,
         getHeadSha: () => Promise.resolve("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
       },
       repositoryRow({ profile_id: "student-profile", assignment_group_id: null }),
@@ -139,6 +140,7 @@ Deno.test(
         sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         headCommitMessage: "Late push to my old individual repo",
         pushedAt: new Date("2026-12-24T12:00:00Z"),
+        eventId: null,
         getHeadSha: () => Promise.resolve("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
       },
       repositoryRow({ profile_id: "student-profile", assignment_group_id: null }),

@@ -22,7 +22,7 @@ export default function BulkModifyGroup({
   trigger: JSX.Element;
   groupToModify?: AssignmentGroupWithMembersAndMentor;
 }) {
-  const { addMovesToFulfill, modProfiles, movesToFulfill, removeMoveToFulfill } = useGroupManagement();
+  const { addMovesToFulfill, movingProfiles, movesToFulfill, removeMoveToFulfill, stagingMode } = useGroupManagement();
   const [membersToRemove, setMembersToRemove] = useState<string[]>([]);
   const [findStrategy, setFindStrategy] = useState<"by_member" | "by_team_name">("by_team_name");
   const [groupToMod, setGroupToMod] = useState<AssignmentGroupWithMembersAndMentor | null>(groupToModify ?? null);
@@ -126,15 +126,19 @@ export default function BulkModifyGroup({
                             key={member.id}
                             uid={member.profile_id}
                             textProps={
-                              membersToRemove.includes(member.profile_id) || modProfiles.includes(member.profile_id)
+                              membersToRemove.includes(member.profile_id) || movingProfiles.includes(member.profile_id)
                                 ? { textDecoration: "line-through" }
                                 : {}
                             }
                           />
-                          {membersToRemove.includes(member.profile_id) || modProfiles.includes(member.profile_id) ? (
+                          {stagingMode === "transition" && movingProfiles.includes(member.profile_id) ? (
+                            // Changed in the list of staged splits and merges, not here.
+                            <Text color="fg.muted">In a staged split or merge</Text>
+                          ) : membersToRemove.includes(member.profile_id) ||
+                            movingProfiles.includes(member.profile_id) ? (
                             <Text
                               onClick={() => {
-                                if (modProfiles.includes(member.profile_id)) {
+                                if (movingProfiles.includes(member.profile_id)) {
                                   const move = movesToFulfill.find((move) => move.profile_id == member.profile_id);
                                   if (move) {
                                     removeMoveToFulfill(move);

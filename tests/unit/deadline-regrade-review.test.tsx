@@ -27,9 +27,19 @@ jest.mock("next/navigation", () => ({
 jest.mock("@/hooks/useClassProfiles", () => ({ useIsInstructor: () => true }));
 jest.mock("@/hooks/useStaffErrorRole", () => ({ useStaffErrorRole: () => "instructor" }));
 jest.mock("@/lib/TimeZoneProvider", () => ({ useTimeZone: () => ({ timeZone: "America/New_York" }) }));
+let mockArchivedGroups: { id: number }[] | null = [];
 jest.mock("@/utils/supabase/client", () => ({
   createClient: () => ({
-    from: () => ({ select: () => ({ in: () => Promise.resolve({ data: [] }) }) })
+    from: () => ({
+      select: () => ({
+        in: () =>
+          Object.assign(Promise.resolve({ data: [], error: null }), {
+            // The page's read of which groups are archived. It fails while there is no list.
+            not: () =>
+              Promise.resolve({ data: mockArchivedGroups, error: mockArchivedGroups ? null : { message: "offline" } })
+          })
+      })
+    })
   })
 }));
 
@@ -147,6 +157,7 @@ function renderPage() {
 beforeEach(() => {
   jest.clearAllMocks();
   mockSearch = "batch=7";
+  mockArchivedGroups = [];
   mockFetchOpenBatch.mockResolvedValue(null);
 });
 
@@ -650,6 +661,105 @@ describe("regrade-late-commits page", () => {
         "/course/5/manage/assignments/9/regrade-late-commits?batch=8"
       );
       expect(screen.queryByRole("button", { name: "Promote" })).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("notices on its next poll that a group was archived, and offers no grading or promotion for it", async () => {
+    jest.useFakeTimers();
+    try {
+      const ungraded = { staged_status: "none" as const, staged_submission_id: null, staged_score: null };
+      const group = { profile_id: null, assignment_group_id: 70 };
+      setRows(
+        [candidate(1, group), candidate(2, { ...group, ...ungraded }), candidate(3, ungraded)],
+        [comparison(1), ...[2, 3].map((id) => comparison(id, { staged_submission_id: null, staged_score: null }))]
+      );
+      mockStage.mockResolvedValue(undefined);
+      renderPage();
+      const disabled = (name: string) =>
+        screen.getAllByRole("button", { name }).map((button) => (button as HTMLButtonElement).disabled);
+      await screen.findByRole("button", { name: "Promote" });
+      expect([disabled("Promote"), disabled("Grade")]).toEqual([[false], [false, false]]);
+
+      mockArchivedGroups = [{ id: 70 }];
+      await act(async () => {
+        jest.advanceTimersByTime(30000);
+      });
+      await waitFor(() => expect(disabled("Promote")).toEqual([true]));
+      expect(disabled("Grade")).toEqual([true, false]);
+      expect(screen.getByRole("button", { name: "Promote" }).title).toBe("Archived groups' submissions are frozen");
+      expect(screen.getAllByText("Group 70 (archived)")).toHaveLength(2);
+
+      fireEvent.click(screen.getByRole("button", { name: "Grade all ungraded" }));
+      await waitFor(() => expect(mockToasterCreate).toHaveBeenCalledTimes(1));
+      expect(mockStage.mock.calls.map((call) => (call[1] as DeadlineRegradeCandidate).id)).toEqual([3]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("offers no grading or promotion for a group until it is known not to be archived", async () => {
+    jest.useFakeTimers();
+    try {
+      const ungraded = { staged_status: "none" as const, staged_submission_id: null, staged_score: null };
+      const failed = { ...ungraded, staged_status: "error" as const };
+      const group = { profile_id: null, assignment_group_id: 70 };
+      setRows(
+        [candidate(1, group), candidate(2, { ...group, ...ungraded }), candidate(3, { ...group, ...failed })].concat(
+          candidate(4, ungraded)
+        ),
+        [comparison(1), ...[2, 3, 4].map((id) => comparison(id, { staged_submission_id: null, staged_score: null }))]
+      );
+      mockStage.mockResolvedValue(undefined);
+      mockArchivedGroups = null;
+      renderPage();
+      const disabled = (name: string) =>
+        screen.getAllByRole("button", { name }).map((button) => (button as HTMLButtonElement).disabled);
+      await screen.findByRole("button", { name: "Promote" });
+      expect([disabled("Promote"), disabled("Grade"), disabled("Retry grading")]).toEqual([
+        [true],
+        [true, false],
+        [true]
+      ]);
+      expect(screen.getByRole("button", { name: "Promote" }).title).toContain("Could not check");
+      fireEvent.click(screen.getByRole("button", { name: "Grade all ungraded" }));
+      await waitFor(() => expect(mockToasterCreate).toHaveBeenCalledTimes(1));
+      expect(mockStage.mock.calls.map((call) => (call[1] as DeadlineRegradeCandidate).id)).toEqual([4]);
+
+      mockArchivedGroups = [];
+      await act(async () => {
+        jest.advanceTimersByTime(30000);
+      });
+      await waitFor(() => expect(disabled("Promote")).toEqual([false]));
+      expect([disabled("Grade"), disabled("Retry grading")]).toEqual([[false, false], [false]]);
+
+      // A later check that fails keeps the last answer.
+      mockArchivedGroups = null;
+      await act(async () => {
+        jest.advanceTimersByTime(30000);
+      });
+      expect(disabled("Promote")).toEqual([false]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("closes an open Promote confirmation when a poll finds that its group was archived", async () => {
+    jest.useFakeTimers();
+    try {
+      setRows([candidate(1, { profile_id: null, assignment_group_id: 70 })], [comparison(1)]);
+      renderPage();
+      fireEvent.click(await screen.findByRole("button", { name: "Promote" }));
+      await screen.findByRole("button", { name: "Replace and promote" });
+
+      mockArchivedGroups = [{ id: 70 }];
+      await act(async () => {
+        jest.advanceTimersByTime(30000);
+      });
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Replace and promote" })).toBeNull());
+      expect(mockToasterCreate).toHaveBeenCalledWith(expect.objectContaining({ title: "Nothing was promoted" }));
+      expect(mockApply).not.toHaveBeenCalled();
     } finally {
       jest.useRealTimers();
     }
