@@ -2274,6 +2274,11 @@ update public.submission_ingestion_leases set leased_at = now() - interval '3 mi
 update public.submissions set ingestion_leased_at = now() - interval '3 minutes' where id = pg_temp.s('rec-sw-first-newer');
 select public.seed_repair_sweep();
 select pg_temp.svc(format('select public.claim_submission_ingestion_lease(%s, %L, 120)', pg_temp.s('rec-sw-first-newer'), pg_temp.token('rec-sw-first-reclaim')));
+select pg_temp.check('15g2a Medium (readiness): reclaimed replacement push is listed and blocks fallback seed assignment',
+  pg_temp.try(format('select exists (select 1 from public.list_live_deferred_replacement_submissions(%s) l where l.id = %s)', (pg_temp.c('rec-sw-first')).a, pg_temp.s('rec-sw-first-newer')), 'instr') = 'true'
+  and public._submission_review_unready_reason(pg_temp.s('rec-sw-first')) = 'replacement_syncing',
+  concat_ws('|', pg_temp.try(format('select exists (select 1 from public.list_live_deferred_replacement_submissions(%s) l where l.id = %s)', (pg_temp.c('rec-sw-first')).a, pg_temp.s('rec-sw-first-newer')), 'instr'),
+                 coalesce(public._submission_review_unready_reason(pg_temp.s('rec-sw-first')), '<null>')));
 select pg_temp.svc(format('select public.complete_submission_ingestion_lease(%s, %L, true)', pg_temp.s('rec-sw-first-newer'), pg_temp.token('rec-sw-first-reclaim')));
 select pg_temp.check('15g2 High #2: sweep-before-reclaim still lets recovered newer push replace fallback seed',
   (select is_active from public.submissions where id = pg_temp.s('rec-sw-first-newer'))
@@ -2311,6 +2316,11 @@ update public.submission_ingestion_leases set leased_at = now() - interval '3 mi
 update public.submissions set ingestion_leased_at = now() - interval '3 minutes' where id = pg_temp.s('rec-late-hb-newer');
 select public.seed_repair_sweep();
 select pg_temp.svc(format('select public.renew_submission_ingestion_lease(%s, %L)', pg_temp.s('rec-late-hb-newer'), pg_temp.token('rec-late-hb-newer')));
+select pg_temp.check('15g4a Medium (readiness): renewed replacement push is listed and blocks fallback seed assignment',
+  pg_temp.try(format('select exists (select 1 from public.list_live_deferred_replacement_submissions(%s) l where l.id = %s)', (pg_temp.c('rec-late-hb')).a, pg_temp.s('rec-late-hb-newer')), 'instr') = 'true'
+  and public._submission_review_unready_reason(pg_temp.s('rec-late-hb')) = 'replacement_syncing',
+  concat_ws('|', pg_temp.try(format('select exists (select 1 from public.list_live_deferred_replacement_submissions(%s) l where l.id = %s)', (pg_temp.c('rec-late-hb')).a, pg_temp.s('rec-late-hb-newer')), 'instr'),
+                 coalesce(public._submission_review_unready_reason(pg_temp.s('rec-late-hb')), '<null>')));
 select pg_temp.svc(format('select public.complete_submission_ingestion_lease(%s, %L, true)', pg_temp.s('rec-late-hb-newer'), pg_temp.token('rec-late-hb-newer')));
 select pg_temp.check('15g4 High #2: late heartbeat + original-token completion after sweep still replaces fallback seed',
   (select is_active from public.submissions where id = pg_temp.s('rec-late-hb-newer'))
@@ -2318,7 +2328,7 @@ select pg_temp.check('15g4 High #2: late heartbeat + original-token completion a
   concat_ws('|', (select is_active from public.submissions where id = pg_temp.s('rec-late-hb-newer')),
                  (select is_active from public.submissions where id = pg_temp.s('rec-late-hb'))));
 
--- 15g5: manual selection AFTER sweep -> manual choice stays active even when the older pending push later completes.
+-- 15g5: manual selection AFTER sweep -> lifts replacement_syncing block and stays active when abandoned push recovers.
 select pg_temp.ingest('rec-manual');
 insert into s select 'rec-manual-old', pg_temp.mk_sub('rec-manual', 'old-manual-sha', interval '2 hours', false);
 insert into s select 'rec-manual-newer', (pg_temp.svc(format(
@@ -2329,8 +2339,18 @@ select pg_temp.complete('rec-manual', 'rec-manual', 1, 100);
 update public.submission_ingestion_leases set leased_at = now() - interval '3 minutes' where submission_id = pg_temp.s('rec-manual-newer');
 update public.submissions set ingestion_leased_at = now() - interval '3 minutes' where id = pg_temp.s('rec-manual-newer');
 select public.seed_repair_sweep();
-select pg_temp.try(format('select public.submission_set_active(%s)', pg_temp.s('rec-manual-old')), 'instr');
 select pg_temp.svc(format('select public.claim_submission_ingestion_lease(%s, %L, 120)', pg_temp.s('rec-manual-newer'), pg_temp.token('rec-manual-reclaim')));
+select pg_temp.check('15g5a Medium (readiness): reclaimed push blocks fallback seed before manual selection',
+  pg_temp.try(format('select exists (select 1 from public.list_live_deferred_replacement_submissions(%s) l where l.id = %s)', (pg_temp.c('rec-manual')).a, pg_temp.s('rec-manual-newer')), 'instr') = 'true'
+  and public._submission_review_unready_reason(pg_temp.s('rec-manual')) = 'replacement_syncing',
+  concat_ws('|', pg_temp.try(format('select exists (select 1 from public.list_live_deferred_replacement_submissions(%s) l where l.id = %s)', (pg_temp.c('rec-manual')).a, pg_temp.s('rec-manual-newer')), 'instr'),
+                 coalesce(public._submission_review_unready_reason(pg_temp.s('rec-manual')), '<null>')));
+select pg_temp.try(format('select public.submission_set_active(%s)', pg_temp.s('rec-manual-old')), 'instr');
+select pg_temp.check('15g5b Medium (readiness): manual selection lifts replacement_syncing block and removes push from deferred list',
+  pg_temp.try(format('select exists (select 1 from public.list_live_deferred_replacement_submissions(%s) l where l.id = %s)', (pg_temp.c('rec-manual')).a, pg_temp.s('rec-manual-newer')), 'instr') = 'false'
+  and public._submission_review_unready_reason(pg_temp.s('rec-manual-old')) is null,
+  concat_ws('|', pg_temp.try(format('select exists (select 1 from public.list_live_deferred_replacement_submissions(%s) l where l.id = %s)', (pg_temp.c('rec-manual')).a, pg_temp.s('rec-manual-newer')), 'instr'),
+                 coalesce(public._submission_review_unready_reason(pg_temp.s('rec-manual-old')), '<null>')));
 select pg_temp.svc(format('select public.complete_submission_ingestion_lease(%s, %L, true)', pg_temp.s('rec-manual-newer'), pg_temp.token('rec-manual-reclaim')));
 select pg_temp.check('15g5 High #2: manual selection after sweep is NOT overwritten when abandoned push recovers',
   (select is_active from public.submissions where id = pg_temp.s('rec-manual-old'))

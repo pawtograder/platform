@@ -1612,3 +1612,36 @@ gitTest(
     assertEquals(l.job.effective_handout_sha, h3);
   }
 );
+
+gitTest(
+  "fork: verified H3 reverts H2 and current handout switched lines chooses H2 base and preserves v1",
+  { fork: true, sourceWork: null },
+  async (l) => {
+    const h3 = await l.handout.commitOn("main", V1, { message: "undo H2\n" });
+    await l.source.git(["fetch", "-q", l.handout.gitDir, `${l.h[2]}:refs/heads/trunk`]);
+    l.job.source_sha = await l.source.commitOn("trunk", { ...V2, "answer.py": "42\n" }, { message: "on H2\n" });
+    l.job.source_handout_sha = null;
+    await l.target.git(["fetch", "-q", l.handout.gitDir, `${h3}:refs/heads/main`]);
+    l.job.expected_target_sha = h3;
+    Object.assign(l.input.target, { syncedRepoSha: h3, verifiedHandoutSha: h3 });
+    await l.handout.setRef("refs/heads/main", l.h[1]);
+    l.input.latestHandoutSha = await l.handout.commitOn(
+      "main",
+      { ...V1, "other.txt": "A\n" },
+      { message: "new history, still v1\n" }
+    );
+    const out = await l.run();
+    assertEquals(out.status, "completed", out.error);
+    assertEquals(text(await l.target.git(["merge-base", out.resultSha!, h3])), h3);
+    assertEquals(l.job.source_handout_sha, l.h[2]);
+    assertEquals(l.job.effective_handout_sha, h3);
+    assertEquals(await l.target.show(out.resultSha!, "README.md"), "v1\n");
+    assertEquals(await l.target.show(out.resultSha!, "answer.py"), "42\n");
+  }
+);
+
+gitTest("import: matching verified H1 template succeeds when handout repository is inaccessible", IMPORT, async (l) => {
+  l.input.handoutRepository = "cs101/gone";
+  const out = await l.run();
+  assertEquals(out.status, "completed", out.error);
+});

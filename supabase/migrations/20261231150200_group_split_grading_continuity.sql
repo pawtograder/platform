@@ -3192,6 +3192,196 @@ $$;
 REVOKE ALL ON FUNCTION public.complete_submission_ingestion_lease(bigint, uuid, boolean) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.complete_submission_ingestion_lease(bigint, uuid, boolean) TO service_role;
 
+-- _submission_review_unready_reason: from 20261231130200_assignment_group_archival_and_lineage.sql.
+-- Also treats a live pending replacement push carrying yielded_seed_fallback_job_id (that is still
+-- eligible to replace the active fallback seed when ingestion completes) as 'replacement_syncing',
+-- matching complete_submission_ingestion_lease and list_live_deferred_replacement_submissions.
+CREATE OR REPLACE FUNCTION public._submission_review_unready_reason(p_submission_id bigint)
+ RETURNS text
+ LANGUAGE sql
+ STABLE COST 10000
+ SET search_path TO ''
+AS $function$
+  SELECT CASE
+    WHEN EXISTS (
+           SELECT 1 FROM public.assignment_groups ag
+           WHERE ag.id = s.assignment_group_id AND ag.archived_at IS NOT NULL
+         )
+      THEN 'group_archived'
+    WHEN s.ingestion_pending THEN 'ingestion_pending'
+    WHEN s.submitted_via IN ('upload', 'pr')
+         AND NOT EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
+      THEN 'no_files'
+    WHEN s.submitted_via = 'git' AND COALESCE(s.run_number, 0) = 0
+         AND EXISTS (SELECT 1 FROM public.workflow_run_error w WHERE w.submission_id = s.id)
+      THEN 'rejected_push'
+    WHEN s.submitted_via = 'manual'
+         AND EXISTS (
+           SELECT 1 FROM public.exam_scanned_submissions e
+           WHERE e.submission_id = s.id AND e.finalized_at IS NULL
+         )
+      THEN 'exam_scan_unfinalized'
+    WHEN EXISTS (
+           SELECT 1
+           FROM public.submissions r
+           JOIN public.submission_ingestion_leases l
+             ON l.submission_id = r.id
+            AND l.leased_at > now() - interval '120 seconds'
+           WHERE r.assignment_id = s.assignment_id
+             AND r.id <> s.id
+             AND r.ingestion_pending
+             AND (
+               r.activate_on_ingestion_complete
+               OR (
+                 r.yielded_seed_fallback_job_id IS NOT NULL
+                 AND NOT COALESCE(r.is_not_graded, false)
+                 AND NOT COALESCE(r.is_staged, false)
+                 AND (
+                   COALESCE(r.staff_triggered, false)
+                   OR public._active_early_finalization_at(
+                     r.assignment_id,
+                     CASE WHEN r.assignment_group_id IS NULL THEN r.profile_id END,
+                     r.assignment_group_id
+                   ) IS NULL
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1
+                   FROM public.push_direct_promotion_versions pv
+                   WHERE pv.assignment_id = r.assignment_id
+                     AND pv.submitter = coalesce('g' || r.assignment_group_id::text, 'p' || r.profile_id::text)
+                     AND pv.student_promoted_at > r.created_at
+                 )
+                 AND (
+                   COALESCE(s.ordinal, 0) < COALESCE(r.ordinal, 0)
+                   OR (COALESCE(s.ordinal, 0) = COALESCE(r.ordinal, 0) AND s.id < r.id)
+                   OR (
+                     s.seed_job_id IS NOT NULL
+                     AND EXISTS (
+                       SELECT 1
+                       FROM public.repository_seed_jobs j
+                       WHERE j.id = s.seed_job_id
+                         AND coalesce(j.seed_ordered_at, j.created_at) < r.created_at
+                     )
+                   )
+                 )
+               )
+             )
+             AND (
+                   (s.assignment_group_id IS NOT NULL AND r.assignment_group_id = s.assignment_group_id)
+                OR (s.assignment_group_id IS NULL AND r.assignment_group_id IS NULL AND r.profile_id = s.profile_id)
+             )
+         )
+      THEN 'replacement_syncing'
+  END
+  FROM public.submissions s
+  WHERE s.id = p_submission_id;
+$function$;
+REVOKE ALL ON FUNCTION public._submission_review_unready_reason(bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._submission_review_unready_reason(bigint) TO service_role;
+
+-- list_live_deferred_replacement_submissions: from 20261226110000_submission_ingestion_leases.sql.
+-- Also includes live pending replacement pushes carrying yielded_seed_fallback_job_id that remain
+-- eligible to replace their submitter's active fallback seed upon completion.
+CREATE OR REPLACE FUNCTION public.list_live_deferred_replacement_submissions(
+  p_assignment_id bigint
+)
+RETURNS TABLE (
+  id bigint,
+  profile_id uuid,
+  assignment_group_id bigint
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_class_id bigint;
+BEGIN
+  SELECT a.class_id
+  INTO v_class_id
+  FROM public.assignments a
+  WHERE a.id = p_assignment_id;
+
+  -- Same answer for a missing assignment and one in another course.
+  IF COALESCE(auth.role(), '') <> 'service_role'
+     AND (
+       v_class_id IS NULL
+       OR (
+         NOT public.authorizeforclassgrader(v_class_id)
+         AND NOT (v_class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')))
+       )
+     ) THEN
+    RAISE EXCEPTION 'Access denied: grader or manage_review_assignments permission is required'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+
+  IF v_class_id IS NULL THEN
+    RETURN;
+  END IF;
+
+  -- 120 seconds: the lease TTL (claim_submission_ingestion_lease's default).
+  RETURN QUERY
+  SELECT s.id, s.profile_id, s.assignment_group_id
+  FROM public.submissions s
+  JOIN public.submission_ingestion_leases l
+    ON l.submission_id = s.id
+   AND l.leased_at > now() - interval '120 seconds'
+  WHERE s.assignment_id = p_assignment_id
+    AND s.ingestion_pending = true
+    AND (
+      s.activate_on_ingestion_complete = true
+      OR (
+        s.yielded_seed_fallback_job_id IS NOT NULL
+        AND NOT COALESCE(s.is_not_graded, false)
+        AND NOT COALESCE(s.is_staged, false)
+        AND (
+          COALESCE(s.staff_triggered, false)
+          OR public._active_early_finalization_at(
+            s.assignment_id,
+            CASE WHEN s.assignment_group_id IS NULL THEN s.profile_id END,
+            s.assignment_group_id
+          ) IS NULL
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM public.push_direct_promotion_versions pv
+          WHERE pv.assignment_id = s.assignment_id
+            AND pv.submitter = coalesce('g' || s.assignment_group_id::text, 'p' || s.profile_id::text)
+            AND pv.student_promoted_at > s.created_at
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM public.submissions a
+          WHERE a.assignment_id = s.assignment_id
+            AND a.id <> s.id
+            AND a.is_active = true
+            AND (
+                  (s.assignment_group_id IS NOT NULL AND a.assignment_group_id = s.assignment_group_id)
+               OR (s.assignment_group_id IS NULL AND a.assignment_group_id IS NULL AND a.profile_id = s.profile_id)
+            )
+            AND (
+              COALESCE(a.ordinal, 0) > COALESCE(s.ordinal, 0)
+              OR (COALESCE(a.ordinal, 0) = COALESCE(s.ordinal, 0) AND a.id > s.id)
+            )
+            AND NOT (
+              a.seed_job_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1
+                FROM public.repository_seed_jobs j
+                WHERE j.id = a.seed_job_id
+                  AND coalesce(j.seed_ordered_at, j.created_at) < s.created_at
+              )
+            )
+        )
+      )
+    )
+  ORDER BY s.id ASC;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.list_live_deferred_replacement_submissions(bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.list_live_deferred_replacement_submissions(bigint) TO authenticated, service_role;
+
 CREATE FUNCTION public.reconcile_seed_pull_request_closed(
   p_seed_job_id bigint,
   p_repository_id bigint,

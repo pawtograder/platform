@@ -463,7 +463,12 @@ class Seeder {
     };
   }
 
-  /** Fetches the handout repository tips once per attempt. Returns null if the handout remote cannot be read. */
+  /**
+   * Fetches the handout repository tips once per attempt and includes both sides' verified local
+   * handout commits so a handout branch reset/rewrite cannot hide an intermediate handout revision
+   * (e.g. H2 under a target's verified H3 that reverted H2). Returns null if the handout remote
+   * cannot be read.
+   */
   #getHandoutTips(): Promise<string[] | null> {
     this.#handoutTipsPromise ??= (async () => {
       const tips: string[] = [];
@@ -486,6 +491,18 @@ class Seeder {
       if (this.input.latestHandoutSha !== null && !tips.includes(this.input.latestHandoutSha)) {
         if (await this.#fetchHandout(this.input.latestHandoutSha)) {
           tips.push(this.input.latestHandoutSha);
+        }
+      }
+      // If neither the handout remote nor latestHandoutSha provided a tip, keep `tips` empty so
+      // `#resolveForkHandout` fails closed rather than trusting recorded lower bounds alone.
+      if (tips.length === 0) return tips;
+      for (const c of [
+        this.#sourceHandoutSha,
+        this.input.target.verifiedHandoutSha,
+        this.input.target.provisioningHandoutSha
+      ]) {
+        if (c !== null && !tips.includes(c) && (await this.#has(c))) {
+          tips.push(c);
         }
       }
       return tips;
@@ -919,8 +936,9 @@ class Seeder {
     }
     // When the source actually descends from its recorded handout (fork mode or direct handout merges),
     // resolve the newest handout commit reachable in sourceSha so stale DB metadata cannot pick an
-    // outdated merge base and restore reverted handout changes.
-    if ((await this.#fetchHandout(from)) && (await isAncestor(this.gitDir, from, sourceSha, this.local))) {
+    // outdated merge base and restore reverted handout changes. Check locally with `#contains` first
+    // so independent template repos with matching verified handouts do not require the handout remote.
+    if (await this.#contains(from, sourceSha)) {
       const resolved = await this.#resolveForkHandout(sourceSha, from);
       if (resolved === null) {
         return stop(
